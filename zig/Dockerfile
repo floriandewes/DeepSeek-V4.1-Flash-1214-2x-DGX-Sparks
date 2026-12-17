@@ -2,7 +2,7 @@
 # (mul1 EXL3, TP=2 on DGX Spark sm_121):
 #   - tensorfold-dsv41 (rank 0 HTTP server)
 #   - tf-dsv41         (rank 1 follower + CLI tools)
-#   - tf-dsv41-token-map, tf-dsv41-assets, tf-dsv41-engram-pack (asset & Engram generators)
+#   - tf-dsv41-token-map, tf-dsv41-assets, tf-dsv41-engram-pack, tf-dsv41-weight-pack (asset, Engram & rank-pack generators)
 #   - libtfgrammar.so  (xgrammar v0.2.8 for structured output & required tool calls)
 #   - tp_mailbox.fatbin (RoCE/TP mailbox kernel for sm_121)
 # Built on NVIDIA's PyTorch container, which already ships CUDA 13, nvcc, NCCL, cuBLAS, libibverbs, PyTorch and Triton
@@ -44,7 +44,7 @@ COPY patches-upstream /opt/tf-patches-upstream
 RUN cd /tensorfold && \
     for p in /opt/tf-patches-upstream/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
 
-# Build tp_mailbox.fatbin, dsv41-serve (tensorfold-dsv41 + tf-dsv41), dsv41-assets, and dsv41-engram-pack
+# Build tp_mailbox.fatbin, dsv41-serve (tensorfold-dsv41 + tf-dsv41), dsv41-assets, dsv41-engram-pack, and dsv41-weight-pack
 RUN cd /tensorfold && \
     mkdir -p /opt/tensorfold/share /opt/tensorfold/lib /opt/tensorfold/share/doc/tensorfold && \
     /usr/local/cuda/bin/nvcc -fatbin -O3 -std=c++17 -gencode=arch=compute_${SM},code=sm_${SM} \
@@ -53,13 +53,14 @@ RUN cd /tensorfold && \
       -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
       -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin -Dsm=${SM} \
       -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4 && \
-    /opt/zig/zig build dsv41-assets dsv41-engram-pack \
+    /opt/zig/zig build dsv41-assets dsv41-engram-pack dsv41-weight-pack \
       -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4 && \
     test -x /opt/tensorfold/bin/tensorfold-dsv41 && \
     test -x /opt/tensorfold/bin/tf-dsv41 && \
     test -x /opt/tensorfold/bin/tf-dsv41-token-map && \
     test -x /opt/tensorfold/bin/tf-dsv41-assets && \
-    test -x /opt/tensorfold/bin/tf-dsv41-engram-pack
+    test -x /opt/tensorfold/bin/tf-dsv41-engram-pack && \
+    test -x /opt/tensorfold/bin/tf-dsv41-weight-pack
 
 # Build libtfgrammar.so (xgrammar v0.2.8) for structured output & required tool calls
 RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules \

@@ -240,11 +240,18 @@ NFS_VOLUME="${NFS_VOLUME:-dsv41-1017-exl3-hf}"
 HEAD_NFS_SERVER="${HEAD_NFS_SERVER:-}"
 HEAD_NFS_VOLUME="${HEAD_NFS_VOLUME:-dsv41-hf-head}"
 
+# Pre-sharded per-rank .tfrank GPU slab weights (parallel O_DIRECT loader; 0 falls back to raw safetensors)
+RANK_PACK="${RANK_PACK:-1}"
+RANK_PACK_THREADS="${RANK_PACK_THREADS:-8}"
+RANK_PACK_VERIFY="${RANK_PACK_VERIFY:-0}"
+
 CACHE_ROOT="${CACHE_ROOT:-$HOME/.cache/dsv41-tensorfold}"
 HEAD_ENGRAM_DIR="${HEAD_ENGRAM_DIR:-$CACHE_ROOT/engram-${ENGRAM_REVISION:0:8}-r0}"
 WORKER_ENGRAM_DIR="${WORKER_ENGRAM_DIR:-\$HOME/.cache/dsv41-tensorfold/engram-${ENGRAM_REVISION:0:8}-r1}"
 ASSETS_DIR="${ASSETS_DIR:-$CACHE_ROOT/assets-${MODEL_NAME}-ctx${CONTEXT}}"
 WORKER_ASSETS_DIR="${WORKER_ASSETS_DIR:-\$HOME/.cache/dsv41-tensorfold/assets-${MODEL_NAME}-ctx${CONTEXT}}"
+RANK_PACK_DIR="${RANK_PACK_DIR:-$CACHE_ROOT/rankpack-${MODEL_NAME}}"
+WORKER_RANK_PACK_DIR="${WORKER_RANK_PACK_DIR:-\$HOME/.cache/dsv41-tensorfold/rankpack-${MODEL_NAME}}"
 PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
@@ -275,8 +282,6 @@ dsv41_engine_env() {
     "TF_COMM_BACKEND=$COMM_BACKEND"
     "TF_DSV41_ASSETS=/assets"
     "TF_DSV41_ENGRAM_DIR=/engram"
-    "TF_DSV41_PREPARED=/prepared"
-    "TF_DSV41_PREPARED_WRITE=1"
     "TF_DSV41_CONTEXT=$CONTEXT"
     "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
     "TF_DSV41_SLOTS=$PARALLEL"
@@ -362,6 +367,18 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
+  if [[ "$RANK_PACK" == "1" ]]; then
+    _out+=(
+      "TF_DSV41_RANK_PACK=/rankpack"
+      "TF_DSV41_RANK_PACK_THREADS=$RANK_PACK_THREADS"
+      "TF_DSV41_RANK_PACK_VERIFY=$RANK_PACK_VERIFY"
+    )
+  else
+    _out+=(
+      "TF_DSV41_PREPARED=/prepared"
+      "TF_DSV41_PREPARED_WRITE=1"
+    )
+  fi
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
   [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")
@@ -506,6 +523,8 @@ prepared_state() {
      "image=$(image_ident "$IMAGE")"
      "model=$MODEL_DIR@$fingerprint"
      "wmodel=$WORKER_MODEL_DIR"
+     "rankpack=$RANK_PACK@$RANK_PACK_DIR"
+     "wrankpack=$WORKER_RANK_PACK_DIR"
      "engram=$ENGRAM_ID@$(engram_rev)"
      "henrgam=$HEAD_ENGRAM_DIR"
      "wengram=$WORKER_ENGRAM_DIR"

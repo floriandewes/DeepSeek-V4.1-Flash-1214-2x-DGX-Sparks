@@ -41,6 +41,7 @@ Image.MAX_IMAGE_PIXELS = 40_000_000  # PIL refuses images over twice this (decom
 
 p = argparse.ArgumentParser()
 p.add_argument("--model", default="/model")
+p.add_argument("--vision-weights", default=os.environ.get("VISION_WEIGHTS", ""))
 p.add_argument("--host", default="127.0.0.1")
 p.add_argument("--port", type=int, default=18950)
 p.add_argument("--max-images", type=int, default=50)
@@ -112,14 +113,22 @@ def load():
     from safetensors import safe_open
 
     t0 = time.time()
-    idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
-    want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
     sd = {}
-    for f in sorted({idx[k] for k in want}):
-        with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
-            for k in want:
-                if idx[k] == f:
+    vw_candidates = [a.vision_weights, os.path.join(a.model, "vision.safetensors")]
+    vw_path = next((p for p in vw_candidates if p and os.path.isfile(p)), None)
+    if vw_path is not None:
+        with safe_open(vw_path, framework="pt", device="cpu") as h:
+            for k in h.keys():
+                if k.startswith(("vision.", "aligner.", "image_")):
                     sd[k] = h.get_tensor(k)
+    else:
+        idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
+        want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
+        for f in sorted({idx[k] for k in want}):
+            with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
+                for k in want:
+                    if idx[k] == f:
+                        sd[k] = h.get_tensor(k)
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device("cuda")  # as generate.py: the RoPE tables (get_vision_cos_sin) are made on it
     vit, aligner = ViT(args), Aligner(args)

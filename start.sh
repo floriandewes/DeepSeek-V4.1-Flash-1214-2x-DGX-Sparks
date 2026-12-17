@@ -57,7 +57,7 @@ STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
 command -v docker >/dev/null || die "docker is not installed"
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$RANK_PACK_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
@@ -319,8 +319,13 @@ if [[ "${VISION:-1}" == 1 ]]; then
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; mkdir -p \$HOME/.cache/dsv41-tensorfold/vision"
       tar -C "$PWD/tools/vision" -cf - . | worker 1 "tar -C \$HOME/.cache/dsv41-tensorfold/vision -xf -"
       log "Vision sidecar: $VISION_CONTAINER on $(worker_host 1) ($VISION_BIND:$VISION_PORT, up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
+      VISION_RP_ARGS=""
+      if [[ "$RANK_PACK" == "1" ]]; then
+        VISION_RP_ARGS="-e VISION_WEIGHTS=/rankpack/vision.safetensors -v $WORKER_RANK_PACK_DIR:/rankpack:ro"
+      fi
       worker 1 "docker run -d --name '$VISION_CONTAINER' --init --gpus all --network host --memory=6g \
         -e VISION_PRELOAD=1 \
+        $VISION_RP_ARGS \
         -v '$WORKER_MODEL_DIR:/model:ro' \
         -v \"\$HOME/.cache/dsv41-tensorfold/vision:/vision:ro\" \
         --entrypoint python3 \
@@ -342,8 +347,13 @@ if [[ "${VISION:-1}" == 1 ]]; then
       docker rm -f "$VISION_CONTAINER" >/dev/null 2>&1 || true
       worker 1 "docker rm -f '$VISION_CONTAINER' >/dev/null 2>&1; true" 2>/dev/null || true
       log "Vision sidecar: $VISION_CONTAINER on $VISION_BIND:$VISION_PORT (up to $VISION_MAX_IMAGES images/frames, $VISION_MAX_ROWS max rows)"
+      VISION_RP_LOCAL=()
+      if [[ "$RANK_PACK" == "1" ]]; then
+        VISION_RP_LOCAL=(-e "VISION_WEIGHTS=/rankpack/vision.safetensors" -v "$RANK_PACK_DIR:/rankpack:ro")
+      fi
       docker run -d --name "$VISION_CONTAINER" --init --gpus all --network host --memory=6g \
         -e VISION_PRELOAD=1 \
+        "${VISION_RP_LOCAL[@]}" \
         -v "$MODEL_DIR:/model:ro" \
         -v "$PWD/tools/vision:/vision:ro" \
         --entrypoint python3 \
@@ -372,13 +382,18 @@ if (( ATTIC_ACTIVE[1] == 1 )); then
   )
 fi
 
+RP_VOL_R1=""
+if [[ "$RANK_PACK" == "1" ]]; then
+  RP_VOL_R1="-v $WORKER_RANK_PACK_DIR:/rankpack:ro"
+fi
 cmd1="tf-dsv41 follow /model /assets"
-remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
+remote="mkdir -p $WORKER_RANK_PACK_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
     -v $WORKER_MODEL_DIR:/model:ro \
     -v $WORKER_ENGRAM_DIR:/engram:ro \
     -v $WORKER_ASSETS_DIR:/assets:ro \
     -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
+    ${RP_VOL_R1} \
     -v $WORKER_PREPARED_DIR:/prepared \
     -v $WORKER_SESSIONS_DIR:/sessions \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
@@ -402,6 +417,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$PREPARED_DIR:/prepared"
       -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
+if [[ "$RANK_PACK" == "1" ]]; then here+=(-v "$RANK_PACK_DIR:/rankpack:ro"); fi
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
@@ -427,7 +443,11 @@ log "Rank 0 here: ${SERVE[*]}"
 [[ "${FOREGROUND:-0}" != 1 ]] || foreground
 
 # ---------------------------------------------------------------- 4. load
-step 4 "Loading: ~99 GiB of EXL3 mul1 weights per Spark, Engram tables, and KV pool"
+if [[ "$RANK_PACK" == "1" ]]; then
+  step 4 "Loading: ~99 GiB rank-pack GPU slabs per Spark (parallel O_DIRECT, $RANK_PACK_THREADS threads), Engram tables, and KV pool"
+else
+  step 4 "Loading: ~99 GiB of EXL3 mul1 weights per Spark, Engram tables, and KV pool"
+fi
 docker logs -f "$CONTAINER_NAME" 2>&1 | sed -u "s/^/  ${D}│${R} /" &
 LOGS_PID=$!
 trap 'kill $LOGS_PID 2>/dev/null || true' EXIT

@@ -4,9 +4,16 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 
 # Checkpoint variant: 0 = stock 1214 EXL3 (default), 1 = DERISKED EXL3 (Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw).
 # DERISKED=0
-# Local EXL3 (mul1) checkpoint path on this Spark (auto-selected from DERISKED; synced to WORKER_MODEL_DIR by prepare.sh).
+# Local EXL3 (mul1) checkpoint path on this Spark (converted once into per-rank .tfrank GPU slabs when RANK_PACK=1).
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+
+# Fast startup via pre-sharded per-rank .tfrank slabs + parallel O_DIRECT loader (default: 1; set 0 for raw safetensors).
+# RANK_PACK=1
+# RANK_PACK_THREADS=8
+# RANK_PACK_VERIFY=0
+# RANK_PACK_DIR=$HOME/.cache/dsv41-tensorfold/rankpack-DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+# WORKER_RANK_PACK_DIR=\$HOME/.cache/dsv41-tensorfold/rankpack-DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 
 # Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
 # CONTEXT=1048576

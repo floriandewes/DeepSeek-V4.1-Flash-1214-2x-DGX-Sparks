@@ -2,8 +2,9 @@
 # Prepare two DGX Sparks to serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) with upstream TensorFold (ashhart/TensorFold):
 #   1. Preflight: docker, GPU, ssh to WORKER, CX7 link detection
 #   2. Engine image (zig/Dockerfile: tensorfold-dsv41, tf-dsv41, tf-dsv41-token-map, tf-dsv41-assets,
-#      tf-dsv41-engram-pack, libtfgrammar.so, tp_mailbox.fatbin) built locally and synced to WORKER
-#   3. Local EXL3 (mul1) weights at MODEL_DIR verified and synced to WORKER_MODEL_DIR over CX7
+#      tf-dsv41-engram-pack, tf-dsv41-weight-pack, libtfgrammar.so, tp_mailbox.fatbin) built locally and synced to WORKER
+#   3. Local EXL3 (mul1) weights at MODEL_DIR converted once into per-rank .tfrank GPU slabs (RANK_PACK=1)
+#      and rank 1 (~99 GiB) + small metadata synced to WORKER over CX7 (or full raw sync when RANK_PACK=0)
 #   4. External Engram shards (47 & 48 of deepseek-ai/DeepSeek-V4.1-Flash-1214) downloaded and packed per rank
 #      (engram-l{1,14}-r0of2.bin here, engram-l{1,14}-r1of2.bin on WORKER)
 #   5. Runtime assets (engram-token-map.bin, rope.bin, sigs.json, aot/ sm_121 Triton cubins) generated and synced
@@ -24,7 +25,7 @@ for arg in "$@"; do
 done
 
 # ---------------------------------------------------------------- 1. preflight
-mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$RANK_PACK_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
 exec 9>"$STATE_DIR/prepare.lock"
 flock -n 9 || die "another prepare.sh is already running; wait for it or stop it"
 
@@ -92,9 +93,78 @@ ver, ab = q.get("version"), q.get("avg_bits")
 print(f"Verified EXL3 mul1 checkpoint (version={ver}, avg_bits={ab})")
 ' "$MODEL_DIR/config.json"
 
-log "Syncing $MODEL_DIR to $(worker_host 1):$WORKER_MODEL_DIR"
-worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
-rsync -a --delete --info=progress2 "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
+if [[ "$RANK_PACK" == "1" ]]; then
+  rp_fp=$(model_fingerprint)
+  rp_stamp="fp=${rp_fp} drafts=${DRAFTS} images=${IMAGES_MODE} wkv=${ENGRAM_WKV_SHARD}"
+  have_rp0=0
+  if [[ -s "$RANK_PACK_DIR/rank0of2.tfrank" ]] && { [[ ! -f "$RANK_PACK_DIR/.stamp" ]] || [[ "$(cat "$RANK_PACK_DIR/.stamp" 2>/dev/null)" == "$rp_stamp" ]]; }; then
+    have_rp0=1
+  fi
+  have_rp1=0
+  if worker 1 "test -s $WORKER_RANK_PACK_DIR/rank1of2.tfrank && { test ! -f $WORKER_RANK_PACK_DIR/.stamp || test \"\$(cat $WORKER_RANK_PACK_DIR/.stamp 2>/dev/null)\" = '$rp_stamp'; }"; then
+    have_rp1=1
+  fi
+  if [[ $have_rp0 -eq 0 || $have_rp1 -eq 0 ]]; then
+    wp_args=(--world 2 --threads "$RANK_PACK_THREADS")
+    [[ "$DRAFTS" == "1" ]] || wp_args+=(--no-drafts)
+    [[ "$IMAGES_MODE" == "native" ]] || wp_args+=(--no-image-bias)
+    [[ "$ENGRAM_WKV_SHARD" == "1" ]] || wp_args+=(--no-engram-wkv-shard)
+    mkdir -p "$RANK_PACK_DIR"
+    if [[ $have_rp0 -eq 0 && $have_rp1 -eq 0 ]]; then
+      RP1_STAGE="$CACHE_ROOT/rankpack-r1-stage"
+      mkdir -p "$RP1_STAGE"
+      log "Converting EXL3 checkpoint in a single pass into rank0of2.tfrank + rank1of2.tfrank + vision.safetensors (~99 GiB/rank)"
+      docker run --rm --network none --user "$(id -u):$(id -g)" \
+        -v "$MODEL_DIR:/model:ro" -v "$RANK_PACK_DIR:/out" -v "$RP1_STAGE:/r1stage" \
+        "$IMAGE" tf-dsv41-weight-pack pack /model /out \
+          --out-r0 /out/rank0of2.tfrank \
+          --out-r1 /r1stage/rank1of2.tfrank \
+          --vision-out /out/vision.safetensors \
+          "${wp_args[@]}"
+      printf '%s\n' "$rp_stamp" > "$RANK_PACK_DIR/.stamp"
+      printf '%s\n' "$rp_stamp" > "$RP1_STAGE/.stamp"
+      W_RP_RESOLVED=$(worker 1 "mkdir -p $WORKER_RANK_PACK_DIR && eval echo $WORKER_RANK_PACK_DIR")
+      log "Syncing rank1of2.tfrank (~99 GiB) to $(worker_host 1):$W_RP_RESOLVED"
+      rsync -a --info=progress2 "$RP1_STAGE/rank1of2.tfrank" "$RP1_STAGE/.stamp" "$(worker_host 1):$W_RP_RESOLVED/"
+      rm -rf "$RP1_STAGE"
+    elif [[ $have_rp0 -eq 0 ]]; then
+      log "Converting rank 0 weights into $RANK_PACK_DIR/rank0of2.tfrank (~99 GiB)"
+      v_args=(--vision-out /out/vision.safetensors)
+      [[ -s "$RANK_PACK_DIR/vision.safetensors" ]] && v_args=(--no-vision)
+      docker run --rm --network none --user "$(id -u):$(id -g)" \
+        -v "$MODEL_DIR:/model:ro" -v "$RANK_PACK_DIR:/out" \
+        "$IMAGE" tf-dsv41-weight-pack pack /model /out \
+          --rank 0 --out-r0 /out/rank0of2.tfrank "${v_args[@]}" "${wp_args[@]}"
+      printf '%s\n' "$rp_stamp" > "$RANK_PACK_DIR/.stamp"
+    else
+      RP1_STAGE="$CACHE_ROOT/rankpack-r1-stage"
+      mkdir -p "$RP1_STAGE"
+      log "Converting rank 1 weights into rank1of2.tfrank (~99 GiB) and transferring to $(worker_host 1)"
+      docker run --rm --network none --user "$(id -u):$(id -g)" \
+        -v "$MODEL_DIR:/model:ro" -v "$RP1_STAGE:/r1stage" \
+        "$IMAGE" tf-dsv41-weight-pack pack /model /r1stage \
+          --rank 1 --out-r1 /r1stage/rank1of2.tfrank --no-vision "${wp_args[@]}"
+      printf '%s\n' "$rp_stamp" > "$RP1_STAGE/.stamp"
+      W_RP_RESOLVED=$(worker 1 "mkdir -p $WORKER_RANK_PACK_DIR && eval echo $WORKER_RANK_PACK_DIR")
+      rsync -a --info=progress2 "$RP1_STAGE/rank1of2.tfrank" "$RP1_STAGE/.stamp" "$(worker_host 1):$W_RP_RESOLVED/"
+      rm -rf "$RP1_STAGE"
+    fi
+  else
+    log "Rank-pack weights already present on both Sparks ($RANK_PACK_DIR/rank0of2.tfrank & worker rank1of2.tfrank)"
+  fi
+  if [[ "${VISION_ON_WORKER:-0}" == "1" && -s "$RANK_PACK_DIR/vision.safetensors" ]]; then
+    W_RP_RESOLVED=$(worker 1 "mkdir -p $WORKER_RANK_PACK_DIR && eval echo $WORKER_RANK_PACK_DIR")
+    log "Syncing vision.safetensors to $(worker_host 1):$W_RP_RESOLVED"
+    rsync -a --info=progress2 "$RANK_PACK_DIR/vision.safetensors" "$(worker_host 1):$W_RP_RESOLVED/"
+  fi
+  log "Syncing lightweight model metadata (excluding raw *.safetensors) to $(worker_host 1):$WORKER_MODEL_DIR"
+  worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
+  rsync -a --exclude='*.safetensors' "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
+else
+  log "Syncing $MODEL_DIR to $(worker_host 1):$WORKER_MODEL_DIR"
+  worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
+  rsync -a --delete --info=progress2 "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
+fi
 
 # ---------------------------------------------------------------- 4. external Engram shards (packed per rank)
 have_r0=0
@@ -152,7 +222,7 @@ fi
 
 # ---------------------------------------------------------------- 5. runtime assets (token map, rope.bin, Triton AOT)
 ./scripts/generate_assets.sh
-W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && eval echo $WORKER_ASSETS_DIR")
+W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_RANK_PACK_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && eval echo $WORKER_ASSETS_DIR")
 log "Syncing runtime assets to $(worker_host 1):$W_ASSETS_RESOLVED"
 rsync -a --delete "$ASSETS_DIR/" "$(worker_host 1):$W_ASSETS_RESOLVED/"
 

@@ -530,9 +530,32 @@ class PreparedState(ScriptTest):
         self.assertEqual(marker.read_text(), "model=valid-before\n")
 
     def test_existing_fields_still_change_marker(self):
-        for var, value in [("DRAFTS", "0"), ("ASSETS_DIR", "/other/assets"), ("WORKER", "w9"), ("TF_REF", "1234")]:
+        for var, value in [("DRAFTS", "0"), ("ASSETS_DIR", "/other/assets"), ("WORKER", "w9"), ("TF_REF", "1234"),
+                           ("RANK_PACK", "0"), ("RANK_PACK_DIR", "/other/rankpack")]:
             with self.subTest(var=var):
                 self.assertChanges({var: value})
+
+
+class RankPackEnv(ScriptTest):
+    """RANK_PACK=1 forwards TF_DSV41_RANK_PACK*; RANK_PACK=0 restores TF_DSV41_PREPARED*."""
+
+    def env_lines(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+        self.assertEqual(code, 0, out)
+        return out.splitlines()
+
+    def test_rank_pack_default_enabled(self):
+        lines = self.env_lines({})
+        self.assertIn("TF_DSV41_RANK_PACK=/rankpack", lines)
+        self.assertIn("TF_DSV41_RANK_PACK_THREADS=8", lines)
+        self.assertIn("TF_DSV41_RANK_PACK_VERIFY=0", lines)
+        self.assertFalse(any(l.startswith("TF_DSV41_PREPARED") for l in lines))
+
+    def test_rank_pack_disabled_uses_prepared_fallback(self):
+        lines = self.env_lines({"RANK_PACK": "0"})
+        self.assertIn("TF_DSV41_PREPARED=/prepared", lines)
+        self.assertIn("TF_DSV41_PREPARED_WRITE=1", lines)
+        self.assertFalse(any(l.startswith("TF_DSV41_RANK_PACK") for l in lines))
 
 
 if __name__ == "__main__":
