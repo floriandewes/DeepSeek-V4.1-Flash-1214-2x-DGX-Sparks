@@ -399,7 +399,7 @@ new file mode 100644
 +    return buf[0 .. n + tail.len];
 +}
 +
-+fn postPeer(srv: *Server, base: []const u8, body: []const u8) !void {
++fn postPeer(srv: *Server, base: []const u8, body: []u8) !void {
 +    var url_buf: [384]u8 = undefined;
 +    const url = std.fmt.bufPrint(&url_buf, "{s}/admin/park", .{std.mem.trimEnd(u8, base, "/")}) catch return error.BadPeer;
 +    var client: std.http.Client = .{ .allocator = srv.gpa, .io = srv.io };
