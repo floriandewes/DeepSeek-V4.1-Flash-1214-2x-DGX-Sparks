@@ -50,15 +50,16 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   trap 'rm -rf -- "$ctx"' EXIT
   cp zig/Dockerfile "$ctx/Dockerfile"
   mkdir -p "$ctx/patches-upstream"
-  cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
+  cp -a zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
+  DOCKER_BUILDKIT=1 docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
     --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" \
     --build-arg TF_REF="$TF_REF" \
     --build-arg ZIG_VERSION="$ZIG_VERSION" \
     --build-arg ZIG_SHA256="$ZIG_SHA256" \
     --build-arg ZIG_MIRRORS="$ZIG_MIRRORS" \
+    --build-arg BUILD_JOBS="$BUILD_JOBS" \
     --build-arg IMAGE_HASH="$hash" \
     "$ctx"
   rm -rf -- "$ctx"; trap - EXIT

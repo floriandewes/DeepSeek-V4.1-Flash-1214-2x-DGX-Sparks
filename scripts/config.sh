@@ -68,6 +68,7 @@ ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 ZIG_MIRRORS="${ZIG_MIRRORS-https://zig.linus.dev/zig}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
+BUILD_JOBS="${BUILD_JOBS:-0}" # 0 = use all CPU cores (nproc) during docker build
 
 # Build-only reference tools for Triton AOT cubins (aot/) and RoPE tables (rope.bin)
 REF_TF_REV="${REF_TF_REV:-c4646171139ee8a3c38103eaa1699dad226ec12b}"
