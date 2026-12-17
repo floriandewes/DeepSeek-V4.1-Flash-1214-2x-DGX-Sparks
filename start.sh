@@ -84,7 +84,8 @@ case "${PREPARE:-auto}" in
   1) need_prepare=1 ;;
   0) ;;
   *) state=$(prepared_state) || die "cannot compute prepared_state"
-     [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || need_prepare=1 ;;
+     [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || need_prepare=1
+     [[ -s "$ASSETS_DIR/aot/aot.json" && -s "$HEAD_ENGRAM_DIR/engram-l1-r0of2.bin" ]] || need_prepare=1 ;;
 esac
 if (( need_prepare )); then
   if (( DRY )); then
@@ -116,19 +117,21 @@ if (( ! DRY )); then
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
   fi
-  # Park any other resident idle peer recipe (glm:8888, inkling:8889, qwen:8891) before checking memory / loading weights.
-  # shellcheck source=scripts/park-peers.sh
-  source ./scripts/park-peers.sh
-  park_peers
-  if (( MIN_AVAIL_GIB > 0 )); then
-    await_memory || true
-    here_gb=$HERE_GB
-    if awk -v a="$here_gb" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a < m)}'; then
-      die "only $here_gb GiB memory available here, $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
-    fi
-    g=$WORKER_GB
-    if awk -v a="$g" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a < m)}'; then
-      die "only $g GiB memory available on $(worker_host 1), $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
+  # When loading weights at boot (TF_PARK_BOOT!=1), park any resident idle peer and check free memory.
+  if [[ "${TF_PARK_BOOT:-0}" != "1" ]]; then
+    # shellcheck source=scripts/park-peers.sh
+    source ./scripts/park-peers.sh
+    park_peers
+    if (( MIN_AVAIL_GIB > 0 )); then
+      await_memory || true
+      here_gb=$HERE_GB
+      if awk -v a="$here_gb" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a < m)}'; then
+        die "only $here_gb GiB memory available here, $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
+      fi
+      g=$WORKER_GB
+      if awk -v a="$g" -v m="$MIN_AVAIL_GIB" 'BEGIN {exit !(a < m)}'; then
+        die "only $g GiB memory available on $(worker_host 1), $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
+      fi
     fi
   fi
   memguard_start

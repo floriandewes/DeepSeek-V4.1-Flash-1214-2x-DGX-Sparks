@@ -1041,7 +1041,7 @@ new file mode 100644
 index 00000000..b31c893e
 --- /dev/null
 +++ b/zig/src/server/rank_park.zig
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,381 @@
 +//! Token-protected rank park API (GLM-5.3-Flash compatible):
 +//! - GET  /admin/resident -> {"resident_mask":N,"generating":N,"lock":true|false}
 +//! - POST /admin/park     -> shed weights on named ranks, keeping process/CUDA/RoCE/NCCL up
@@ -1074,7 +1074,7 @@ index 00000000..b31c893e
 +        const need = neededMask() catch return .{};
 +        const miss = policy.missing(srv.engine.residentRanks(), need);
 +        if (miss == 0) return .{};
-+        if (srv.generating.load(.seq_cst) != 0) return error.Busy;
++        if (srv.generating.load(.seq_cst) > 1) return error.Busy;
 +        try srv.engine.parkRanks(miss, true);
 +        return .{};
 +    }
@@ -1094,7 +1094,9 @@ index 00000000..b31c893e
 +    const miss = policy.missing(srv.engine.residentRanks(), need);
 +    if (miss != 0) {
 +        if (!autoLoad()) return error.Parked;
-+        if (srv.generating.load(.seq_cst) != 0 or cur_admits > 1) return error.Busy;
++        // request_gate.enter already incremented srv.generating for this request, so > 1 means another request is active.
++        if (srv.generating.load(.seq_cst) > 1 or cur_admits > 1) return error.Busy;
++        std.log.info("rank park: auto-loading missing ranks mask={d} (parking peers first)", .{miss});
 +        try parkPeers(srv, need);
 +        try srv.engine.parkRanks(miss, true);
 +    }
@@ -1541,13 +1543,14 @@ index 1a289e4c..aa004800 100644
      if (cancel_ids.match(route)) |rid| { // an admin action: answered at once, outside admission
          discardBody(conn, a);
          return cancel_ids.post(srv, conn, a, rid);
-@@ -306,6 +312,14 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+@@ -306,6 +312,15 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
      conn.lease = if (entered.held.lease) |*lease| lease else null; // n choices count each against the caps
      defer conn.lease = null;
      if (entered.refusal) |refusal| return refuse(conn, a, is_anthropic, refusal);
 +    var park_guard: rank_park.Guard = .{};
 +    if (is_text and !is_input_tokens) {
-+        park_guard = rank_park.prepare(srv) catch {
++        park_guard = rank_park.prepare(srv) catch |err| {
++            std.log.warn("rank park: prepare refused request ({t})", .{err});
 +            discardBody(conn, a);
 +            return rank_park.retryChat(conn);
 +        };
