@@ -16,7 +16,7 @@ diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/d
          try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
          try w.bufs.ensureUnusedCapacity(w.gpa, 1);
          var keys: [2][]u8 = undefined;
-+        var reuse = [_]bool{false}**2;
++        var reuse = [2]bool{ false, false };
          var made: usize = 0;
          var published = false;
          errdefer if (!published) {

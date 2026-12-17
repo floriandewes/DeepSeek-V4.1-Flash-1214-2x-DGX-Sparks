@@ -14,7 +14,7 @@ diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/d
 +            for (n.shape[0..n.rank]) |d| elems = try std.math.mul(usize, elems, d);
 +            const len = try std.math.mul(usize, elems, n.kind.size());
 +            const key = try w.gpa.dupe(u8, n.name);
-+            w.map.putAssumeCapacity(key, .{ .ptr = 0, .len = len, .kind = n.kind, .sha256 = .{0}**32, .shape = n.shape, .rank = n.rank });
++            w.map.putAssumeCapacity(key, .{ .ptr = 0, .len = len, .kind = n.kind, .sha256 = @splat(0), .shape = n.shape, .rank = n.rank });
 +        }
 +    }
 +
