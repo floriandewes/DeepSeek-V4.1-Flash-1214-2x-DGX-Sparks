@@ -1,0 +1,83 @@
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -129,6 +129,8 @@
+     ext: ?Ext = null,
+     /// rank 0's clean stop of every rank (model.zig: the TP session's announceStop), run by `stop`
+     on_stop: ?struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) void } = null,
++    /// A follower's park or reload while the plan link stays up (rank park). Null on a process that never follows.
++    on_park: ?struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, reload: bool, mask: u32) anyerror!void } = null,
+     pf_switch: ?PfSwitch = null, // several live slots: a multi-segment prefill run's slot switch; null: one slot
+     pf_stash: ?PfStash = null, // the CED stash ring made the current slot's before a stash step (swapped lazily)
+     /// the multi-segment prefill run in flight (forward_prefill.promptMulti; its glue reads it), null outside one
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -12,6 +12,13 @@
+ pub const op_greedy: i64 = 2;
+ pub const op_keep: i64 = 3;
+ pub const op_stop: i64 = 4;
++/// 70: [op, reload, mask] shed or reload weights without leaving the plan link.
++pub const op_park: i64 = 70;
++
++pub fn sendPark(f: *Forward, reload: bool, mask: u32) !void {
++    if (f.link == null or !f.leads()) return;
++    try f.link.?.send(&.{ op_park, @intFromBool(reload), @as(i64, mask) });
++}
+ pub const op_ds_ingest: i64 = 5;
+ pub const op_ds_propose: i64 = 6;
+ pub const op_prefill: i64 = 7;
+@@ -283,6 +290,10 @@
+             if (msg.len != 2 or msg[1] < 0) return error.BadPlan;
+             try f.followCalib(@intCast(msg[1]));
+         },
++        op_park => {
++            if (msg.len < 3 or msg[2] < 0) return error.BadPlan;
++            if (f.on_park) |p| try p.run(p.ctx, msg[1] != 0, @intCast(msg[2]));
++        },
+         op_stop => return true,
+         op_sess_save => {
+             const x = f.sess orelse return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -62,6 +62,8 @@
+     begun_dev: bool = false,
+     prev_ext: ?fwd.Forward.Ext = null,
+     stats: struct { device_starts: u64 = 0, device_dropped: u64 = 0 } = .{},
++    /// TF_PARK_BOOT left the markov tables on disk. loadMarkov fills them with the checkpoint.
++    needs_weights: bool = false,
+ 
+     /// The buffer roles DSpark adds to the forward's plan (call before Runner.bind).
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, ingest_rows: u32) !void {
+@@ -134,9 +136,12 @@
+         try @import("construction.zig").attach(f, x, Drop.run);
+         registered = true;
+         errdefer @import("construction.zig").failed(f, x);
+-        try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
+-        try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
+-        if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
++        const parked = if (r.weights.get("dspark.markov.w1")) |t| t.ptr == 0 else false;
++        if (parked) x.needs_weights = true else {
++            try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
++            try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
++            if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
++        }
+         x.pass_calls = try emit.emitPass(x.arena.allocator(), cfg, f.widths, f.opts, n);
+         x.head = x.pass_calls.len;
+         for (x.pass_calls, 0..) |c, i| if (std.mem.eql(u8, c.name, "glue.ds_out")) {
+@@ -204,6 +209,14 @@
+         gpa.destroy(x);
+     }
+ 
++    pub fn loadMarkov(x: *GpuPass) !void {
++        const r = x.f.runner;
++        try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(x.w1));
++        try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(x.w2));
++        if (x.conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
++        x.needs_weights = false;
++    }
++
+     fn fetch(r: *run.Runner, name: []const u8, out: []u8) !void {
+         const t = r.weights.get(name) orelse return error.NoWeight;
+         if (t.len < out.len) return error.NoWeight;

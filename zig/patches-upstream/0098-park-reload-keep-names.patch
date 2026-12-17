@@ -1,0 +1,40 @@
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -134,7 +134,9 @@
+     fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
+         var total: usize = 0;
+         for (items, 0..) |n, i| {
+-            if (w.map.contains(n.name)) return error.DuplicateWeight;
++            if (w.map.get(n.name)) |have| {
++                if (have.ptr != 0) return error.DuplicateWeight;
++            }
+             for (items[0..i]) |old| if (std.mem.eql(u8, old.name, n.name)) return error.DuplicateWeight;
+             total = try std.math.add(usize, total, try w.devLen(n));
+         }
+@@ -142,6 +144,7 @@
+         try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
+         try w.bufs.ensureUnusedCapacity(w.gpa, 1);
+         var keys: [2][]u8 = undefined;
++        var reuse = [_]bool{false}**2;
+         var made: usize = 0;
+         var published = false;
+         errdefer if (!published) {
+@@ -163,11 +166,16 @@
+             const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
+             var shape = n.shape;
+             if (sl) |s| shape[0] = s.rows;
+-            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank });
++            const rec: Tensor = .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank };
++            if (w.map.getPtr(n.name)) |slot| {
++                slot.* = rec;
++                reuse[i] = true;
++            } else w.map.putAssumeCapacity(keys[i], rec);
+             offset += dlen;
+         }
+         w.bytes = held;
+         published = true;
++        for (reuse[0..made], keys[0..made]) |reused, key| if (reused) w.gpa.free(key);
+         offset = 0;
+         for (items) |n| {
+             if (isPlainF32(n)) {

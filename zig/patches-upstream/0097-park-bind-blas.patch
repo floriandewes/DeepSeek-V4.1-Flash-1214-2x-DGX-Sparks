@@ -1,0 +1,64 @@
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -88,6 +88,9 @@
+     spec: ?spec_mod.Spec = null,
+     /// each slot's stream state (null: free)
+     by_slot: []?*St,
++    park_fn: ?*const fn (*anyopaque, u32, bool) anyerror!void = null,
++    park_ctx: ?*anyopaque = null,
++    resident_fn: ?*const fn (*anyopaque) u32 = null,
+     retired: [16]bool = @splat(false),
+     release_requested: [16]bool = @splat(false),
+     pub const init = @import("lane_owner.zig").init;
+@@ -105,7 +108,19 @@
+         return .{ .ptr = x, .vtable = if (pieces) &vtable_pieces else &vtable };
+     }
+ 
+-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked, .first_row = firstRow };
++    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .park_ranks = parkRanks, .resident_ranks = residentRanks, .first_masked = firstMasked, .first_row = firstRow };
++
++    fn parkRanks(ptr: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        const x: *Lanes = @ptrCast(@alignCast(ptr));
++        const f = x.park_fn orelse return error.Unsupported;
++        try f(x.park_ctx orelse return error.Unsupported, mask, reload);
++    }
++
++    fn residentRanks(ptr: *anyopaque) u32 {
++        const x: *Lanes = @ptrCast(@alignCast(ptr));
++        const f = x.resident_fn orelse return 0;
++        return f(x.park_ctx orelse return 0);
++    }
+     /// a target that runs prompts in pieces (iface.Target begin / piece / finish): the round planner may use them
+     const vtable_pieces: be.Backend.VTable = blk: {
+         var v = vtable;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -151,6 +151,9 @@
+         const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
++        s.x.park_fn = parkModel;
++        s.x.park_ctx = m;
++        s.x.resident_fn = residentModel;
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+@@ -347,6 +350,16 @@
+         try m.ctx.makeCurrent();
+     }
+ 
++    fn parkModel(ctx: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        const m: *model.Model = @ptrCast(@alignCast(ctx));
++        try m.parkRanks(mask, reload);
++    }
++
++    fn residentModel(ctx: *anyopaque) u32 {
++        const m: *model.Model = @ptrCast(@alignCast(ctx));
++        return m.resident_mask;
++    }
++
+     pub fn engine(s: *Served) api.Engine {
+         return s.rec.engine();
+     }
