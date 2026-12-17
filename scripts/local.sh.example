@@ -9,11 +9,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 
 # Fast startup via pre-sharded per-rank .tfrank slabs + parallel O_DIRECT loader (default: 1; set 0 for raw safetensors).
+# Defaults to ${MODEL_DIR}.tfrank beside MODEL_DIR (and ${WORKER_MODEL_DIR}.tfrank on the worker).
 # RANK_PACK=1
 # RANK_PACK_THREADS=8
 # RANK_PACK_VERIFY=0
-# RANK_PACK_DIR=$HOME/.cache/dsv41-tensorfold/rankpack-DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
-# WORKER_RANK_PACK_DIR=\$HOME/.cache/dsv41-tensorfold/rankpack-DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+# RANK_PACK_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw.tfrank
+# WORKER_RANK_PACK_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw.tfrank
 
 # Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
 # CONTEXT=1048576

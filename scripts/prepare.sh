@@ -159,7 +159,7 @@ if [[ "$RANK_PACK" == "1" ]]; then
   fi
   log "Syncing lightweight model metadata (excluding raw *.safetensors) to $(worker_host 1):$WORKER_MODEL_DIR"
   worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
-  rsync -a --exclude='*.safetensors' "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
+  rsync -a --exclude='*.safetensors' --exclude='*.tfrank' "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
 else
   log "Syncing $MODEL_DIR to $(worker_host 1):$WORKER_MODEL_DIR"
   worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
