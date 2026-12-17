@@ -23,6 +23,14 @@ park_peers_log() {
   fi
 }
 
+# Only bits 0..1 (mask 3) correspond to the two Spark ranks we park. Peers
+# that initialize resident_mask to 0xffffffff (e.g. GLM booted resident) leave
+# upper unused bits set after clearing ranks 0..1 (0xfffffffc = 4294967292).
+park_mask_clear() {
+  local m="${1:-}"
+  [[ "$m" =~ ^[0-9]+$ ]] && (( (m & 3) == 0 ))
+}
+
 # name port token holder wait_s
 park_peer() {
   local name="$1" port="$2" token="$3" holder="$4" wait_s="$5"
@@ -57,7 +65,7 @@ park_peer() {
     gen=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); g=d.get("generating"); print("" if g is None else g)' "$body")
     mask=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("resident_mask", 1))' "$body")
     rm -f "$hdr" "$body"
-    if [[ "$mask" == "0" ]]; then
+    if park_mask_clear "$mask"; then
       park_peers_log "park handshake: $name on port $port is already parked"
       return 0
     fi
@@ -84,7 +92,7 @@ park_peer() {
     if [[ "$code" == "200" ]]; then
       mask=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("resident_mask", "?"))' "$body")
       rm -f "$hdr" "$body"
-      [[ "$mask" == "0" ]] || park_peers_fail "park handshake: $name park left resident_mask=$mask"
+      park_mask_clear "$mask" || park_peers_fail "park handshake: $name park left resident_mask=$mask"
       park_peers_log "park handshake: parked $name on port $port (both ranks)"
       return 0
     fi
