@@ -116,17 +116,21 @@ diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/dee
          tr.step("weights", cuda.usage(false));
          m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
          try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
-@@ -383,26 +413,22 @@
+@@ -383,26 +413,26 @@
              pf.state(&m.f).long.lazy = .{ .bytes = kv.value };
          };
          // TF_DSV41_EX_STACKS=1: the experts' suh / svh stacks read where the weights hold them (no second copy)
 -        if ((try ex_stacks.enabled())) _ = try ex_stacks.bind(&m.runner, &m.weights, &bp);
-+        if (m.heavy) if ((try ex_stacks.enabled())) _ = try ex_stacks.bind(&m.runner, &m.weights, &bp);
++        if (m.heavy) {
++            if ((try ex_stacks.enabled())) _ = try ex_stacks.bind(&m.runner, &m.weights, &bp);
++        }
          // TF_DSV41_FORMS_INPLACE=1: the dense forms over their trellis (not a second copy), unless a program reads it
 -        if ((try forms_inplace.enabled())) {
-+        if (m.heavy) if ((try forms_inplace.enabled())) {
++        if (m.heavy) {
++            if ((try forms_inplace.enabled())) {
              const ws = &pf.state(&m.f).k4ws.plan;
              _ = try forms_inplace.bind(gpa, &m.runner, &m.weights, if (ws.*) |*w| &.{ &bp, w } else &.{&bp});
++            }
          }
          tr.plan(bp.totals());
          try m.runner.bind(&bp);
