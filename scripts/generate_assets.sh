@@ -78,13 +78,22 @@ dsv41_engine_env AOT_ENV
 ENV_FLAGS=()
 for kv in "${AOT_ENV[@]}"; do ENV_FLAGS+=(-e "$kv"); done
 
+log "Enumerating Triton AOT needs for ranks 0 and 1 in parallel (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
+AOT_PIDS=()
 for r in 0 1; do
-  log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
   docker run --rm --network none --user "$(id -u):$(id -g)" \
     "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
     -v "$ASSETS_DIR:/assets" \
-    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json"
+    "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json" &
+  AOT_PIDS+=($!)
+done
+AOT_RC=0
+for pid in "${AOT_PIDS[@]}"; do
+  wait "$pid" || AOT_RC=$?
+done
+(( AOT_RC == 0 )) || die "Triton AOT needs enumeration failed (exit $AOT_RC)"
 
+for r in 0 1; do
   log "Compiling missing sm_121 Triton AOT cubins for rank $r"
   docker run --rm --network none --gpus all --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e TRITON_CACHE_DIR=/tmp/triton-cache \

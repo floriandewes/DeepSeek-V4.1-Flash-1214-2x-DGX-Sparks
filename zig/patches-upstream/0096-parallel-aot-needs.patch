@@ -1,0 +1,656 @@
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 3c9489bf..5d7ca3a5 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -36,16 +36,23 @@ pub const Needs = struct {
+     pub fn program(n: *Needs, cs: []const calls.Call) !u64 {
+         var arena = std.heap.ArenaAllocator.init(n.gpa);
+         defer arena.deinit();
++        return n.programWithArena(&arena, cs);
++    }
++
++    /// Like `program`, reusing `ra` across calls to avoid per-program arena allocations.
++    pub fn programWithArena(n: *Needs, ra: *std.heap.ArenaAllocator, cs: []const calls.Call) !u64 {
++        _ = ra.reset(.retain_capacity);
++        const a = ra.allocator();
+         var ids: std.ArrayList(u64) = .empty;
+         for (cs) |*c| if (c.triton) {
+-            const key = try n.reduce(arena.allocator(), c);
++            const key = try n.reduce(a, c);
+             const got = try n.keys.getOrPut(n.gpa, key);
+             if (!got.found_existing) {
+                 got.key_ptr.* = try n.gpa.dupe(u8, key);
+                 got.value_ptr.* = 0;
+             }
+             got.value_ptr.* += 1;
+-            try ids.append(arena.allocator(), got.index);
++            try ids.append(a, got.index);
+         };
+         n.programs += 1;
+         std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+@@ -59,6 +66,47 @@ pub const Needs = struct {
+         return h.final();
+     }
+ 
++    /// Like `programWithArena`, returning an order-independent fingerprint of the set of variant keys
++    /// (safe to compare across independent worker `Needs` maps).
++    pub fn programWithSetHash(n: *Needs, ra: *std.heap.ArenaAllocator, cs: []const calls.Call) !u64 {
++        _ = ra.reset(.retain_capacity);
++        const a = ra.allocator();
++        var hashes: std.ArrayList(u64) = .empty;
++        for (cs) |*c| if (c.triton) {
++            const key = try n.reduce(a, c);
++            const got = try n.keys.getOrPut(n.gpa, key);
++            if (!got.found_existing) {
++                got.key_ptr.* = try n.gpa.dupe(u8, key);
++                got.value_ptr.* = 0;
++            }
++            got.value_ptr.* += 1;
++            try hashes.append(a, std.hash.Wyhash.hash(0, key));
++        };
++        n.programs += 1;
++        std.mem.sort(u64, hashes.items, {}, std.sort.asc(u64));
++        var h = std.hash.Wyhash.init(0);
++        var last: ?u64 = null;
++        for (hashes.items) |kh| {
++            if (last != null and last.? == kh) continue;
++            h.update(std.mem.asBytes(&kh));
++            last = kh;
++        }
++        return h.final();
++    }
++
++    /// Merges `src`'s programs and variant launch counts into `dst` in `src`'s key order.
++    pub fn merge(dst: *Needs, src: *const Needs) !void {
++        dst.programs += src.programs;
++        for (src.keys.keys(), src.keys.values()) |k, cnt| {
++            const got = try dst.keys.getOrPut(dst.gpa, k);
++            if (!got.found_existing) {
++                got.key_ptr.* = try dst.gpa.dupe(u8, k);
++                got.value_ptr.* = 0;
++            }
++            got.value_ptr.* += cnt;
++        }
++    }
++
+     /// The kernel function a launch names: the one whose parameters hold every argument the call passes.
+     fn resolve(n: *const Needs, c: *const calls.Call) !*const Fn {
+         const fns = n.sigs.map.get(c.name) orelse return error.NoKernel;
+@@ -243,40 +291,70 @@ fn earlyOn() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_KV_SPLIT_EARLY", false);
+ }
+ 
+-const period: i64 = 256;
++pub const period: i64 = 256;
+ 
+ /// A program family over one position: `emit(end)` (the window or segment ending there).
+-const Family = struct {
++pub const Family = struct {
+     ctx: *const anyopaque,
+     emit: *const fn (ctx: *const anyopaque, a: std.mem.Allocator, end: i64) anyerror![]const calls.Call,
+ };
+ 
+ /// Ends [lo, hi]: the first 512 each, then every 256th, plus 256 on each side where two samples' launches differ.
+-fn scan(n: *Needs, fam: Family, lo: i64, hi: i64) !void {
++pub fn scanSerial(n: *Needs, fam: Family, lo: i64, hi: i64) !void {
+     if (hi < lo) return;
++    var pa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer pa.deinit();
++    var ra = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer ra.deinit();
+     const fp = struct {
+-        fn at(nd: *Needs, f: Family, e: i64) !u64 {
+-            var arena = std.heap.ArenaAllocator.init(nd.gpa);
+-            defer arena.deinit();
+-            return nd.program(try f.emit(f.ctx, arena.allocator(), e));
++        fn at(nd: *Needs, f: Family, p: *std.heap.ArenaAllocator, r: *std.heap.ArenaAllocator, e: i64) !u64 {
++            _ = p.reset(.retain_capacity);
++            return nd.programWithArena(r, try f.emit(f.ctx, p.allocator(), e));
+         }
+     }.at;
+     var e = lo;
+-    while (e <= @min(hi, lo + 2 * period - 1)) : (e += 1) _ = try fp(n, fam, e);
++    while (e <= @min(hi, lo + 2 * period - 1)) : (e += 1) _ = try fp(n, fam, &pa, &ra, e);
+     if (e > hi) return;
+-    var prev = try fp(n, fam, e - 1);
++    var prev = try fp(n, fam, &pa, &ra, e - 1);
+     var at = e - 1 + period;
+     while (at <= hi) : (at += period) {
+-        const cur = try fp(n, fam, at);
++        const cur = try fp(n, fam, &pa, &ra, at);
+         if (cur != prev) {
+             // a threshold crossed between the samples: every position around it
+             var x = @max(lo, at - 2 * period + 1);
+-            while (x <= @min(hi, at + period)) : (x += 1) _ = try fp(n, fam, x);
++            while (x <= @min(hi, at + period)) : (x += 1) _ = try fp(n, fam, &pa, &ra, x);
+         }
+         prev = cur;
+     }
+     var x = @max(lo, hi - period + 1);
+-    while (x <= hi) : (x += 1) _ = try fp(n, fam, x);
++    while (x <= hi) : (x += 1) _ = try fp(n, fam, &pa, &ra, x);
++}
++
++fn scan(n: *Needs, fam: Family, lo: i64, hi: i64) !void {
++    return @import("aot_sweep.zig").sweepScan(n, fam, lo, hi);
++}
++
++/// One decode row count `r`: eager scan across [r, limit] plus every bucket end >= r - 1.
++pub fn scanDecodeRow(
++    n: *Needs,
++    cfg: *const Config,
++    w: *const block.Widths,
++    o: block.Options,
++    layers: []const u32,
++    r: i64,
++    limit: i64,
++    ends: []const u64,
++) !void {
++    const c: Ctx = .{ .cfg = cfg, .w = w, .o = o, .layers = layers, .rows = r };
++    try scanSerial(n, .{ .ctx = &c, .emit = decodeAt }, r, limit);
++    var pa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer pa.deinit();
++    var ra = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer ra.deinit();
++    for (ends) |e| if (@as(i64, @intCast(e)) + 1 >= r) {
++        _ = pa.reset(.retain_capacity);
++        _ = try n.programWithArena(&ra, try block.emit(pa.allocator(), cfg, w, o, layers, r, @as(i64, @intCast(e)) + 1 - r, true));
++    };
+ }
+ 
+ const Ctx = struct {
+@@ -367,19 +445,8 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
+     const limit = sv.o.limit;
+     const ends = try bucketEnds(a, sv.graphs, @intCast(limit));
+     const max_rows: i64 = @max(16, cfg.dspark_block + 1);
+-    // one slot: eager at every end, graphed at every bucket's end
+-    var r: i64 = 1;
+-    while (r <= max_rows) : (r += 1) {
+-        const c: Ctx = .{ .cfg = cfg, .w = w, .o = sv.o, .layers = layers, .rows = r };
+-        try scan(n, .{ .ctx = &c, .emit = decodeAt }, r, limit);
+-        for (ends) |e| if (@as(i64, @intCast(e)) + 1 >= r) {
+-            var pa = std.heap.ArenaAllocator.init(gpa);
+-            defer pa.deinit();
+-            _ = try n.program(try block.emit(pa.allocator(), cfg, w, sv.o, layers, r, @as(i64, @intCast(e)) + 1 - r, true));
+-        };
+-        try log.print("aot-needs: decode {d} rows, {d} programs, {d} variants\n", .{ r, n.programs, n.keys.count() });
+-        try log.flush();
+-    }
++    // one slot: eager at every end, graphed at every bucket's end (parallel across row counts)
++    try @import("aot_sweep.zig").sweepDecode(n, cfg, w, sv.o, layers, max_rows, limit, ends, log);
+     // row mode: every bucket up to the cap at every context bucket
+     if (sv.slots > 1) {
+         var o = sv.o;
+diff --git a/zig/src/families/deepseek_v41/aot_sweep.zig b/zig/src/families/deepseek_v41/aot_sweep.zig
+index 4f64d225..5d46ea55 100644
+--- a/zig/src/families/deepseek_v41/aot_sweep.zig
++++ b/zig/src/families/deepseek_v41/aot_sweep.zig
+@@ -1,4 +1,4 @@
+-//! Parallel sweep for independent prefill row counts in `aot_needs.zig`, merging deterministically.
++//! Parallel sweeps for `aot_needs.zig` (decode rows, single-family scans, and prefill rows), merging deterministically.
+ const std = @import("std");
+ const builtin = @import("builtin");
+ const aot_needs = @import("aot_needs.zig");
+@@ -6,7 +6,7 @@ const block = @import("block.zig");
+ const block_prefill = @import("block_prefill.zig");
+ const Config = @import("config.zig").Config;
+ 
+-const max_workers = 8;
++const max_workers = 20;
+ 
+ /// Runs `emitPrefill` and records every Triton launch for `rows` in `1..=max_rows`, merging deterministically.
+ pub fn sweepPrefill(
+@@ -159,6 +159,367 @@ fn sweepPrefillWorkers(
+     }
+ }
+ 
++/// Runs decode row enumeration for `r` in `1..=max_rows` in parallel across CPU cores, merging in exact `1..=max_rows` order.
++pub fn sweepDecode(
++    n: *aot_needs.Needs,
++    cfg: *const Config,
++    w: *const block.Widths,
++    o: block.Options,
++    layers: []const u32,
++    max_rows: i64,
++    limit: i64,
++    ends: []const u64,
++    log: ?*std.Io.Writer,
++) !void {
++    if (max_rows <= 0) return;
++    const total: usize = @intCast(max_rows);
++    const workers: usize = if (builtin.single_threaded or total < 2)
++        1
++    else
++        @min(max_workers, @min(total, @max(1, std.Thread.getCpuCount() catch 4)));
++    return sweepDecodeWorkers(n, cfg, w, o, layers, max_rows, limit, ends, log, workers);
++}
++
++fn sweepDecodeWorkers(
++    n: *aot_needs.Needs,
++    cfg: *const Config,
++    w: *const block.Widths,
++    o: block.Options,
++    layers: []const u32,
++    max_rows: i64,
++    limit: i64,
++    ends: []const u64,
++    log: ?*std.Io.Writer,
++    workers_in: usize,
++) !void {
++    if (max_rows <= 0) return;
++    const total: usize = @intCast(max_rows);
++    const workers = @min(max_workers, @min(total, @max(1, workers_in)));
++    if (workers == 1) {
++        var r: i64 = 1;
++        while (r <= max_rows) : (r += 1) {
++            try aot_needs.scanDecodeRow(n, cfg, w, o, layers, r, limit, ends);
++            if (log) |lw| {
++                try lw.print("aot-needs: decode {d} rows, {d} programs, {d} variants\n", .{ r, n.programs, n.keys.count() });
++                try lw.flush();
++            }
++        }
++        return;
++    }
++
++    const RowResult = struct {
++        arena: std.heap.ArenaAllocator,
++        needs: aot_needs.Needs,
++        err: ?anyerror = null,
++    };
++
++    const results = try std.heap.page_allocator.alloc(RowResult, total);
++    defer std.heap.page_allocator.free(results);
++    for (results) |*res| {
++        res.* = .{
++            .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
++            .needs = .{ .gpa = undefined, .sigs = n.sigs },
++        };
++    }
++    defer for (results) |*res| res.arena.deinit();
++
++    const Shared = struct {
++        cfg: *const Config,
++        w: *const block.Widths,
++        o: block.Options,
++        layers: []const u32,
++        limit: i64,
++        ends: []const u64,
++        results: []RowResult,
++        next: std.atomic.Value(usize) = .init(0),
++
++        fn run(s: *@This()) void {
++            while (true) {
++                const idx = s.next.fetchAdd(1, .monotonic);
++                if (idx >= s.results.len) return;
++                const res = &s.results[idx];
++                res.needs.gpa = res.arena.allocator();
++                aot_needs.scanDecodeRow(&res.needs, s.cfg, s.w, s.o, s.layers, @as(i64, @intCast(idx)) + 1, s.limit, s.ends) catch |e| {
++                    res.err = e;
++                };
++            }
++        }
++    };
++
++    var shared: Shared = .{
++        .cfg = cfg,
++        .w = w,
++        .o = o,
++        .layers = layers,
++        .limit = limit,
++        .ends = ends,
++        .results = results,
++    };
++    var threads: [max_workers]?std.Thread = @splat(null);
++    for (1..workers) |i| {
++        threads[i] = std.Thread.spawn(.{}, Shared.run, .{&shared}) catch null;
++    }
++    shared.run();
++    for (threads[0..workers]) |t| if (t) |th| th.join();
++
++    for (results, 0..) |*res, idx| {
++        if (res.err) |e| return e;
++        try n.merge(&res.needs);
++        if (log) |lw| {
++            try lw.print("aot-needs: decode {d} rows, {d} programs, {d} variants\n", .{ idx + 1, n.programs, n.keys.count() });
++            try lw.flush();
++        }
++    }
++}
++
++/// Parallel equivalent of `aot_needs.scanSerial`: evaluates the exact same head, coarse samples, threshold-crossing
++/// windows, and tail across worker threads, then merges deterministically.
++pub fn sweepScan(n: *aot_needs.Needs, fam: aot_needs.Family, lo: i64, hi: i64) !void {
++    if (hi < lo) return;
++    const workers: usize = if (builtin.single_threaded or hi - lo + 1 <= 2 * aot_needs.period)
++        1
++    else
++        @min(max_workers, @max(1, std.Thread.getCpuCount() catch 4));
++    return sweepScanWorkers(n, fam, lo, hi, workers);
++}
++
++fn sweepScanWorkers(n: *aot_needs.Needs, fam: aot_needs.Family, lo: i64, hi: i64, workers_in: usize) !void {
++    if (hi < lo) return;
++    const period = aot_needs.period;
++    const workers = @min(max_workers, @max(1, workers_in));
++    if (workers == 1 or hi - lo + 1 <= 2 * period) {
++        return aot_needs.scanSerial(n, fam, lo, hi);
++    }
++
++    const head_end: i64 = lo + 2 * period - 1;
++    const coarse_n: usize = @intCast(@divTrunc(hi - head_end, period) + 1);
++    const coarse_fps = try std.heap.page_allocator.alloc(u64, coarse_n);
++    defer std.heap.page_allocator.free(coarse_fps);
++
++    const Range = struct { lo: i64, hi: i64 };
++    const Job = struct {
++        fam: aot_needs.Family,
++        sigs: *const aot_needs.Sigs,
++        arena: std.heap.ArenaAllocator,
++        needs: aot_needs.Needs,
++        // Pass 1: coarse sample indices [c_lo, c_hi)
++        head_end: i64,
++        c_lo: usize,
++        c_hi: usize,
++        coarse_fps: []u64,
++        // Pass 2: flattened dense positions [d_lo, d_hi) over `ranges`
++        ranges: []const Range = &.{},
++        d_lo: usize = 0,
++        d_hi: usize = 0,
++        err: ?anyerror = null,
++
++        fn runCoarse(job: *@This()) void {
++            job.needs.gpa = job.arena.allocator();
++            var pa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++            defer pa.deinit();
++            var ra = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++            defer ra.deinit();
++            for (job.c_lo..job.c_hi) |j| {
++                _ = pa.reset(.retain_capacity);
++                const e = job.head_end + @as(i64, @intCast(j)) * period;
++                const prog = job.fam.emit(job.fam.ctx, pa.allocator(), e) catch |err| {
++                    job.err = err;
++                    return;
++                };
++                job.coarse_fps[j] = job.needs.programWithSetHash(&ra, prog) catch |err| {
++                    job.err = err;
++                    return;
++                };
++            }
++        }
++
++        fn runDense(job: *@This()) void {
++            if (job.err != null or job.d_lo >= job.d_hi) return;
++            var pa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++            defer pa.deinit();
++            var ra = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++            defer ra.deinit();
++            var pos: usize = 0;
++            for (job.ranges) |rg| {
++                const len: usize = @intCast(rg.hi - rg.lo + 1);
++                const rg_lo = @max(pos, job.d_lo);
++                const rg_hi = @min(pos + len, job.d_hi);
++                if (rg_lo < rg_hi) {
++                    var e: i64 = rg.lo + @as(i64, @intCast(rg_lo - pos));
++                    const e_end: i64 = rg.lo + @as(i64, @intCast(rg_hi - pos));
++                    while (e < e_end) : (e += 1) {
++                        _ = pa.reset(.retain_capacity);
++                        const prog = job.fam.emit(job.fam.ctx, pa.allocator(), e) catch |err| {
++                            job.err = err;
++                            return;
++                        };
++                        _ = job.needs.programWithArena(&ra, prog) catch |err| {
++                            job.err = err;
++                            return;
++                        };
++                    }
++                }
++                pos += len;
++            }
++        }
++    };
++
++    const active = @min(workers, coarse_n);
++    var jobs: [max_workers]Job = undefined;
++    var threads: [max_workers]?std.Thread = @splat(null);
++    {
++        const base = coarse_n / active;
++        const rem = coarse_n % active;
++        var cur: usize = 0;
++        for (0..workers) |i| {
++            const len = if (i < active) base + @intFromBool(i < rem) else 0;
++            jobs[i] = .{
++                .fam = fam,
++                .sigs = n.sigs,
++                .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
++                .needs = .{ .gpa = undefined, .sigs = n.sigs },
++                .head_end = head_end,
++                .c_lo = cur,
++                .c_hi = cur + len,
++                .coarse_fps = coarse_fps,
++            };
++            cur += len;
++        }
++    }
++    defer for (0..workers) |i| jobs[i].arena.deinit();
++
++    // Pass 1: coarse samples in parallel
++    for (1..active) |i| {
++        threads[i] = std.Thread.spawn(.{}, Job.runCoarse, .{&jobs[i]}) catch null;
++        if (threads[i] == null) jobs[i].runCoarse();
++    }
++    jobs[0].runCoarse();
++    for (threads[0..active]) |t| if (t) |th| th.join();
++    for (0..workers) |i| if (jobs[i].err) |e| return e;
++
++    // Collect head, threshold-crossing windows, and tail
++    var range_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer range_arena.deinit();
++    const ra_alloc = range_arena.allocator();
++    var ranges: std.ArrayList(Range) = .empty;
++    try ranges.append(ra_alloc, .{ .lo = lo, .hi = head_end });
++    for (1..coarse_n) |j| {
++        if (coarse_fps[j] != coarse_fps[j - 1]) {
++            const at = head_end + @as(i64, @intCast(j)) * period;
++            try ranges.append(ra_alloc, .{
++                .lo = @max(lo, at - 2 * period + 1),
++                .hi = @min(hi, at + period),
++            });
++        }
++    }
++    try ranges.append(ra_alloc, .{ .lo = @max(lo, hi - period + 1), .hi = hi });
++
++    var total_dense: usize = 0;
++    for (ranges.items) |rg| total_dense += @intCast(rg.hi - rg.lo + 1);
++    const dense_active = @min(workers, total_dense);
++    {
++        const base = total_dense / dense_active;
++        const rem = total_dense % dense_active;
++        var cur: usize = 0;
++        for (0..workers) |i| {
++            const len = if (i < dense_active) base + @intFromBool(i < rem) else 0;
++            jobs[i].ranges = ranges.items;
++            jobs[i].d_lo = cur;
++            jobs[i].d_hi = cur + len;
++            if (i >= active) jobs[i].needs.gpa = jobs[i].arena.allocator();
++            cur += len;
++        }
++    }
++
++    // Pass 2: head + threshold windows + tail in parallel
++    threads = @splat(null);
++    for (1..dense_active) |i| {
++        threads[i] = std.Thread.spawn(.{}, Job.runDense, .{&jobs[i]}) catch null;
++        if (threads[i] == null) jobs[i].runDense();
++    }
++    jobs[0].runDense();
++    for (threads[0..dense_active]) |t| if (t) |th| th.join();
++
++    for (0..workers) |i| {
++        if (jobs[i].err) |e| return e;
++        try n.merge(&jobs[i].needs);
++    }
++}
++
++test "aot-sweep: parallel decode sweep matches serial sweep exactly" {
++    const gpa = std.testing.allocator;
++    const parsed = try std.json.parseFromSlice(struct { kernels: aot_needs.Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
++    defer parsed.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    const check = @import("calls_check.zig");
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    for (0..cfg.layers) |L| try w.gm.put(a, @intCast(L), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    try w.dense.put(a, "dspark.main_proj", try w.k2("L40.attn.wkv"));
++    var backbone: [64]u32 = undefined;
++    for (backbone[0..cfg.layers], 0..) |*l, i| l.* = @intCast(i);
++    const layers = backbone[0..cfg.layers];
++    const ends = [_]u64{ 127, 511, 2047, 4095 };
++    const o: block.Options = .{ .limit = 4096 };
++    var serial: aot_needs.Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
++    defer serial.deinit();
++    var parallel: aot_needs.Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
++    defer parallel.deinit();
++    try sweepDecodeWorkers(&serial, &cfg, &w, o, layers, 6, 4096, &ends, null, 1);
++    try sweepDecodeWorkers(&parallel, &cfg, &w, o, layers, 6, 4096, &ends, null, 4);
++    try std.testing.expect(serial.programs > 0);
++    try std.testing.expectEqual(serial.programs, parallel.programs);
++    try std.testing.expectEqual(serial.keys.count(), parallel.keys.count());
++    for (serial.keys.keys(), parallel.keys.keys(), serial.keys.values()) |k, pk, cnt| {
++        try std.testing.expectEqualStrings(k, pk);
++        try std.testing.expectEqual(cnt, parallel.keys.get(k).?);
++    }
++}
++
++test "aot-sweep: parallel scan matches serial scan exactly" {
++    const gpa = std.testing.allocator;
++    const parsed = try std.json.parseFromSlice(struct { kernels: aot_needs.Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
++    defer parsed.deinit();
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w: block.Widths = .{};
++    const check = @import("calls_check.zig");
++    try check.parseDense(a, &w, @embedFile("fixtures/dense-k2.txt"));
++    try check.parseExperts(a, &w, @embedFile("fixtures/expert-k2.txt"));
++    for (0..cfg.layers) |L| try w.gm.put(a, @intCast(L), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    try w.dense.put(a, "dspark.main_proj", try w.k2("L40.attn.wkv"));
++    var backbone: [64]u32 = undefined;
++    for (backbone[0..cfg.layers], 0..) |*l, i| l.* = @intCast(i);
++    const dec = backbone[try @import("ced.zig").decoderStart(&cfg)..cfg.layers];
++    const Ctx = struct { cfg: *const Config, w: *const block.Widths, o: block.Options, layers: []const u32, rows: i64 };
++    const emit = struct {
++        fn f(ctx: *const anyopaque, alloc: std.mem.Allocator, end: i64) anyerror![]const @import("block_calls.zig").Call {
++            const c: *const Ctx = @ptrCast(@alignCast(ctx));
++            return block_prefill.emitReplay(alloc, c.cfg, c.w, c.o, c.layers, c.rows, end - c.rows, .decoder);
++        }
++    }.f;
++    const ctx: Ctx = .{ .cfg = &cfg, .w = &w, .o = .{ .limit = 4096 }, .layers = dec, .rows = 127 };
++    const fam: aot_needs.Family = .{ .ctx = &ctx, .emit = emit };
++    var serial: aot_needs.Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
++    defer serial.deinit();
++    var parallel: aot_needs.Needs = .{ .gpa = gpa, .sigs = &parsed.value.kernels };
++    defer parallel.deinit();
++    try aot_needs.scanSerial(&serial, fam, 127, 4095);
++    try sweepScanWorkers(&parallel, fam, 127, 4095, 4);
++    try std.testing.expect(serial.programs > 0);
++    try std.testing.expectEqual(serial.programs, parallel.programs);
++    try std.testing.expectEqual(serial.keys.count(), parallel.keys.count());
++    for (serial.keys.keys(), serial.keys.values()) |k, cnt| {
++        try std.testing.expectEqual(cnt, parallel.keys.get(k).?);
++    }
++}
++
+ test "aot-sweep: parallel prefill sweep matches serial sweep exactly" {
+     const gpa = std.testing.allocator;
+     const parsed = try std.json.parseFromSlice(struct { kernels: aot_needs.Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f4360c4f..b6ffe240 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -432,29 +432,28 @@ pub const Emitter = struct {
+         return e.fusedNorm(tag, ps, null);
+     }
+ 
+-    var dense_gb10_cached: ?bool = null;
+-    var dense_gb10_mtp_cached: ?bool = null;
+-    var dense_pdl_cached: ?bool = null;
++    var dense_gb10_cached: std.atomic.Value(u8) = .init(0);
++    var dense_gb10_mtp_cached: std.atomic.Value(u8) = .init(0);
++    var dense_pdl_cached: std.atomic.Value(u8) = .init(0);
++
++    fn readBoolCached(cache: *std.atomic.Value(u8), comptime name: [:0]const u8, default: bool) bool {
++        const cur = cache.load(.acquire);
++        if (cur != 0) return cur == 2;
++        const v = @import("sys").environment.read(bool, name, default) catch default;
++        cache.store(if (v) 2 else 1, .release);
++        return v;
++    }
+ 
+     fn denseGb10Enabled() bool {
+-        if (dense_gb10_cached) |v| return v;
+-        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10", true) catch true;
+-        dense_gb10_cached = v;
+-        return v;
++        return readBoolCached(&dense_gb10_cached, "TF_DSV41_DENSE_GB10", true);
+     }
+ 
+     fn denseGb10MtpEnabled() bool {
+-        if (dense_gb10_mtp_cached) |v| return v;
+-        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10_MTP", true) catch true;
+-        dense_gb10_mtp_cached = v;
+-        return v;
++        return readBoolCached(&dense_gb10_mtp_cached, "TF_DSV41_DENSE_GB10_MTP", true);
+     }
+ 
+     fn densePdlEnabled() bool {
+-        if (dense_pdl_cached) |v| return v;
+-        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_PDL", false) catch false;
+-        dense_pdl_cached = v;
+-        return v;
++        return readBoolCached(&dense_pdl_cached, "TF_DSV41_DENSE_PDL", false);
+     }
+ 
+     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
+diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
+index 217d3638..0d6059c2 100644
+--- a/zig/src/families/deepseek_v41/block_index.zig
++++ b/zig/src/families/deepseek_v41/block_index.zig
+@@ -34,22 +34,24 @@ pub fn ticketLen(e: *const Emitter) i64 {
+     return if (e.o.r1 or e.o.r1_sig) 1024 else 256;
+ }
+ 
+-var attn_split_rows_cached: ?i64 = null;
+-var attn_split_swa_rows_cached: ?i64 = null;
+-var draft_attn_split_rows_cached: ?i64 = null;
+-var attn_split_p2_cached: ?bool = null;
++var attn_split_rows_cached: std.atomic.Value(i64) = .init(-1);
++var attn_split_swa_rows_cached: std.atomic.Value(i64) = .init(-1);
++var draft_attn_split_rows_cached: std.atomic.Value(i64) = .init(-1);
++var attn_split_p2_cached: std.atomic.Value(u8) = .init(0);
+ 
+ fn readSplitP2() bool {
+-    if (attn_split_p2_cached) |v| return v;
++    const cur = attn_split_p2_cached.load(.acquire);
++    if (cur != 0) return cur == 2;
+     const v = @import("sys").environment.read(bool, "TF_DSV41_ATTN_SPLIT_P2", true) catch true;
+-    attn_split_p2_cached = v;
++    attn_split_p2_cached.store(if (v) 2 else 1, .release);
+     return v;
+ }
+ 
+-fn readSplitRows(cache: *?i64, comptime name: [:0]const u8, default: i64) i64 {
+-    if (cache.*) |v| return v;
++fn readSplitRows(cache: *std.atomic.Value(i64), comptime name: [:0]const u8, default: i64) i64 {
++    const cur = cache.load(.acquire);
++    if (cur >= 0) return cur;
+     const v: i64 = @intCast((@import("sys").environment.read(?u32, name, null) catch null) orelse @as(u32, @intCast(default)));
+-    cache.* = v;
++    cache.store(v, .release);
+     return v;
+ }
+ 
