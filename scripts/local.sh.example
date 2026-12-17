@@ -44,3 +44,9 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...
+
+# Rank park (GLM-5.3-Flash compatible). Do not commit TF_PARK_TOKEN to git.
+# TF_PARK_TOKEN=...
+# TF_PARK_PEERS="http://127.0.0.1:8888"   # optional: peers to auto-park when DeepSeek unparks on request
+# TF_PARK_BOOT=0                          # 1: boot parked, load .tfrank on first completion (~20-30s)
+# TF_PARK_AUTO=1                          # 1: auto-park peers & auto-unpark on request; 0: manual /admin/unpark only

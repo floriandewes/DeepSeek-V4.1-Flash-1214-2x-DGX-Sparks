@@ -1,0 +1,1558 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 93a127af..75de1961 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -353,6 +353,10 @@ pub const Engine = struct {
+         /// TensorFold Myelin live telemetry and control API when opened with --myelin; null otherwise.
+         myelin: ?*const fn (ctx: *anyopaque) ?MyelinApi = null,
+         configure_stall: ?*const fn (*anyopaque, stall.Config) anyerror!void = null, // --stall-seconds, once after open; null: refused
++        /// Drop or reload device weights for the ranks in `mask` without leaving the process. Null: no park support.
++        park_ranks: ?*const fn (ctx: *anyopaque, mask: u32, reload: bool) anyerror!void = null,
++        /// Bitmask of ranks whose weights are currently resident. Null: every rank is resident.
++        resident_ranks: ?*const fn (ctx: *anyopaque) u32 = null,
+     };
+     pub fn info(e: Engine) Info {
+         var out = e.vtable.info(e.ctx);
+@@ -457,6 +461,16 @@ pub const Engine = struct {
+         const f = e.vtable.myelin orelse return null;
+         return f(e.ctx);
+     }
++    /// Free or reload device weights for the ranks named in `mask` without tearing down the process.
++    pub fn parkRanks(e: Engine, mask: u32, reload: bool) anyerror!void {
++        const f = e.vtable.park_ranks orelse return error.Unsupported;
++        return f(e.ctx, mask, reload);
++    }
++    /// Bitmask of ranks currently holding device weights (`0xffffffff` when park is unsupported).
++    pub fn residentRanks(e: Engine) u32 {
++        const f = e.vtable.resident_ranks orelse return 0xffffffff;
++        return f(e.ctx);
++    }
+ };
+ 
+ /// A backend's own driver for a lone greedy stream (the GPU round), which LaneHost runs while the stream is alone.
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index e297e6e8..c5f54295 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -34,6 +34,13 @@ const lane_trace = @import("lane_trace.zig");
+ const reply_keep = @import("lane_host_reply_keep.zig");
+ const remote = @import("lane_remote.zig");
+ 
++pub const ParkWait = struct {
++    mask: u32,
++    reload: bool,
++    done: bool = false,
++    failed: bool = false,
++};
++
+ pub const LaneHost = struct {
+     gpa: Allocator,
+     io: std.Io,
+@@ -43,6 +50,8 @@ pub const LaneHost = struct {
+     proposers: ?Proposers = null, // a family's own copy proposer (null: lanes.SuffixLookup at `min_match`)
+     mutex: std.Io.Mutex = .init,
+     wake: std.Io.Condition = .init,
++    /// Set by an HTTP thread; the engine thread frees or reloads ranks while idle, then wakes the waiter.
++    park_wait: ?*ParkWait = null,
+     queued: std.ArrayList(*Job) = .empty,
+     admitted: std.ArrayList(*Job) = .empty,
+     filling: std.ArrayList(*Job) = .empty, // admitted jobs whose prompt is still going in, a chunk a round, oldest first
+@@ -195,6 +204,8 @@ pub const LaneHost = struct {
+         .memory_op = memory_host.call,
+         .myelin = @import("lane_host_myelin.zig").apiFn,
+         .configure_stall = @import("lane_host_stall.zig").configure,
++        .park_ranks = parkRanksFn,
++        .resident_ranks = residentRanksFn,
+     };
+ 
+     const scored_vtable = @import("lane_host_vtable.zig").scoring(plain_vtable, scoring.score, null);
+@@ -568,6 +579,66 @@ pub const LaneHost = struct {
+         };
+     }
+ 
++    fn parkRanksFn(ctx: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        return self(ctx).runPark(mask, reload);
++    }
++
++    fn residentRanksFn(ctx: *anyopaque) u32 {
++        return self(ctx).residentBits();
++    }
++
++    /// Engine thread (idle): run the queued park/unpark under this thread's CUDA context and wake the waiter.
++    pub fn servicePark(h: *LaneHost) void {
++        h.mutex.lockUncancelable(h.io);
++        const w = h.park_wait;
++        h.mutex.unlock(h.io);
++        const op = w orelse return;
++        var failed = false;
++        if (h.core.backend.vtable.park_ranks) |f| {
++            f(h.core.backend.ptr, op.mask, op.reload) catch |err| {
++                std.log.err("rank park: backend park_ranks failed ({t})", .{err});
++                failed = true;
++            };
++        } else failed = true;
++        h.mutex.lockUncancelable(h.io);
++        op.failed = failed;
++        op.done = true;
++        if (h.park_wait == op) h.park_wait = null;
++        h.wake.broadcast(h.io);
++        h.mutex.unlock(h.io);
++    }
++
++    /// Queue a park/unpark on the engine thread and wait until it completes.
++    pub fn runPark(h: *LaneHost, mask: u32, reload: bool) !void {
++        if (h.core.backend.vtable.park_ranks == null) return error.Unsupported;
++        var op: ParkWait = .{ .mask = mask, .reload = reload };
++        h.mutex.lockUncancelable(h.io);
++        if (h.park_wait != null) {
++            h.mutex.unlock(h.io);
++            return error.Busy;
++        }
++        h.park_wait = &op;
++        h.wake.broadcast(h.io);
++        var spins: u32 = 0;
++        while (!op.done) {
++            h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
++            spins += 1;
++            if (spins > 9000) {
++                if (h.park_wait == &op) h.park_wait = null;
++                h.mutex.unlock(h.io);
++                return error.ParkTimeout;
++            }
++        }
++        const failed = op.failed;
++        h.mutex.unlock(h.io);
++        if (failed) return error.ParkFailed;
++    }
++
++    pub fn residentBits(h: *LaneHost) u32 {
++        const f = h.core.backend.vtable.resident_ranks orelse return 0xffffffff;
++        return f(h.core.backend.ptr);
++    }
++
+     fn run(h: *LaneHost) void {
+         @import("lane_host_run.zig").run(h);
+     }
+diff --git a/zig/src/core/lane_host_run.zig b/zig/src/core/lane_host_run.zig
+index d3892847..355f96d7 100644
+--- a/zig/src/core/lane_host_run.zig
++++ b/zig/src/core/lane_host_run.zig
+@@ -75,6 +75,11 @@ fn loop(comptime memory: bool, h: *LaneHost) void {
+             if (@import("lane_host_myelin.zig").idle(h)) continue; // --myelin only: before an idle weight release
+             if (@import("lane_activity.zig").idleRows(h, &activity)) continue;
+             if (h.cache) |s| if (s.confidential_keep) s.collectExpired(); // an idle host still wipes kept states at their deadline
++            if (h.park_wait != null) {
++                h.unlock();
++                h.servicePark();
++                continue;
++            }
+             if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0) and (h.queued.items.len == 0 or h.admitted.items.len >= h.info_.lanes or admit.holds(h)))
+                 h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+             h.unlock();
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index 64dd2b37..1a1dc61f 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -335,6 +335,11 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+             continue;
+         }
+         if (!work) {
++            if (h.park_wait != null) {
++                h.unlock();
++                h.servicePark();
++                continue;
++            }
+             if (@import("lane_activity.zig").idleRows(h, &activity)) continue;
+             if (h.cancels.items.len == 0 and (!memory or h.mem_ops.asks.items.len == 0)) h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
+             h.unlock();
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index 7fbfb782..21f4f783 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -181,6 +181,10 @@ pub const Backend = struct {
+         reports_fill: bool = false,
+         /// The stream left the rounds: free its caches and held drafts.
+         release: *const fn (ptr: *anyopaque, s: *Stream) void,
++        /// Drop or reload this process's weights for the ranks in `mask` (null: this engine has no park).
++        park_ranks: ?*const fn (ptr: *anyopaque, mask: u32, reload: bool) anyerror!void = null,
++        /// Bits of ranks whose weights are resident (null: every rank, so a park client does not reload).
++        resident_ranks: ?*const fn (ptr: *anyopaque) u32 = null,
+         /// A prompt in pieces between rounds (`Rounds`) instead of `prefill`: begin, pieces, finish; null: whole only.
+         begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
+         piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 628db20e..66f1b955 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -132,6 +132,20 @@ pub const Model = struct {
+     grammar: ?*gg.Masks = null,
+     /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
+     l2pf: ?*l2pf_mod.L2pf = null,
++    /// TF_PARK_BOOT: shapes are recorded and the device upload waits for a completion.
++    defer_weights: bool = false,
++    /// Device weights are currently resident on GPU. False while parked.
++    heavy: bool = false,
++    /// Bitmask of ranks currently holding weights (read by HTTP /admin/resident).
++    resident_mask: std.atomic.Value(u32) = .init(0),
++    /// Resolved `.tfrank` path kept so unpark reloads in ~20-30s via parallel O_DIRECT.
++    rank_pack_path: ?[]u8 = null,
++    rank_pack_threads: u32 = 8,
++    rank_pack_verify: bool = false,
++    /// Buffer plan kept so unpark can re-bind weight-backed roles and re-upload forms.
++    plan_keep: ?*buffers.Plan = null,
++    /// External roles bound into `m.weights` (ex_stacks / forms_inplace), re-bound on unpark.
++    weight_bound_roles: std.ArrayList([]u8) = .empty,
+ 
+     /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
+     pub fn draftPass(m: *Model) ?iface.Pass {
+@@ -163,6 +177,14 @@ pub const Model = struct {
+         // gpa.create applies no field defaults: optional parts start null so close() never frees garbage
+         m.pass = null;
+         m.l2pf = null;
++        m.defer_weights = false;
++        m.heavy = false;
++        m.resident_mask = .init(0);
++        m.rank_pack_path = null;
++        m.rank_pack_threads = 8;
++        m.rank_pack_verify = false;
++        m.plan_keep = null;
++        m.weight_bound_roles = .empty;
+         m.sessions = null;
+         m.slots = 1;
+         m.slot_set = null;
+@@ -264,6 +286,7 @@ pub const Model = struct {
+             .engram_shard_world = if (engram_wkv_shard) world else 1,
+         }; // no weights check reads the digests here (load.zig)
+         if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
++        m.defer_weights = parkBootWanted();
+         var cache: ?prepared.Cache = null;
+         defer if (cache) |*c| c.deinit();
+         var rank_pack_digest: ?[32]u8 = null;
+@@ -293,32 +316,46 @@ pub const Model = struct {
+             try rank_pack_cuda.admitLoaded(&m.cfg, &rp);
+             const rp_threads = try @import("sys").environment.read(u32, "TF_DSV41_RANK_PACK_THREADS", 8);
+             const rp_verify = try @import("sys").environment.read(bool, "TF_DSV41_RANK_PACK_VERIFY", false);
+-            const st = try rank_pack_cuda.load(gpa, io, &m.weights, &m.driver, m.stream, &rp, rp_threads, rp_verify);
++            m.rank_pack_path = try gpa.dupe(u8, rp_path);
++            m.rank_pack_threads = rp_threads;
++            m.rank_pack_verify = rp_verify;
+             rank_pack_digest = rp.header.checkpoint_digest;
+-            const secs = @as(f64, @floatFromInt(st.elapsed_ns)) / 1e9;
+-            const gib = @as(f64, @floatFromInt(st.gpu_bytes)) / (1 << 30);
+-            std.log.info("dsv41 load: rank-pack {s}: {d:.1} GiB in {d:.0} ms ({d:.2} GiB/s, {d} slabs, {d} tensors, {d} threads, O_DIRECT={}, verify={})", .{
+-                rp_path,
+-                gib,
+-                secs * 1000.0,
+-                if (secs > 0) gib / secs else 0.0,
+-                st.slabs,
+-                st.tensors,
+-                st.threads,
+-                st.direct_io,
+-                st.verified,
+-            });
++            if (m.defer_weights) {
++                try rank_pack_cuda.noteHeader(&m.weights, &rp);
++            } else {
++                const st = try rank_pack_cuda.load(gpa, io, &m.weights, &m.driver, m.stream, &rp, rp_threads, rp_verify);
++                const secs = @as(f64, @floatFromInt(st.elapsed_ns)) / 1e9;
++                const gib = @as(f64, @floatFromInt(st.gpu_bytes)) / (1 << 30);
++                std.log.info("dsv41 load: rank-pack {s}: {d:.1} GiB in {d:.0} ms ({d:.2} GiB/s, {d} slabs, {d} tensors, {d} threads, O_DIRECT={}, verify={})", .{
++                    rp_path,
++                    gib,
++                    secs * 1000.0,
++                    if (secs > 0) gib / secs else 0.0,
++                    st.slabs,
++                    st.tensors,
++                    st.threads,
++                    st.direct_io,
++                    st.verified,
++                });
++            }
+         } else {
+             m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
+             m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
+             try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
+             // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
+-            cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
++            cache = if (cuda_stage.isStaged(o) or m.defer_weights) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
+             var t_build: i96 = 0;
+             var t_upload: i96 = 0;
+             const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
+             const readers = try @import("core").checkpoint_read_ahead.optInReaders();
+             for (m.pl.layers, 0..) |*l, i| {
++                if (m.defer_weights) {
++                    var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
++                    defer schema.deinit();
++                    try schema.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
++                    try m.weights.note(&schema);
++                    continue;
++                }
+                 var reading: @import("core").checkpoint_read_ahead.Scope = .{};
+                 defer reading.deinit();
+                 var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
+@@ -346,24 +383,32 @@ pub const Model = struct {
+                 t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+             }
+             {
+-                var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
+-                defer b.deinit();
+-                const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+-                var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
+-                defer schema.deinit();
+-                if (cache != null) {
++                if (m.defer_weights) {
++                    var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
++                    defer schema.deinit();
+                     try schema.top(&m.pl);
+                     try schema.dspark(&m.pl);
++                    try m.weights.note(&schema);
++                } else {
++                    var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
++                    defer b.deinit();
++                    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++                    var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
++                    defer schema.deinit();
++                    if (cache != null) {
++                        try schema.top(&m.pl);
++                        try schema.dspark(&m.pl);
++                    }
++                    if (cache == null or !try cache.?.get(&b, "top", schema.out.items)) {
++                        try b.top(&m.pl);
++                        try b.dspark(&m.pl);
++                        if (cache) |*c| c.put(&b, "top") catch |e| if (!quiet) std.log.warn("dsv41 prepared: top not written ({t})", .{e});
++                    }
++                    const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
++                    try m.weights.upload(&m.driver, &b);
++                    t_build += t1 - t0;
++                    t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+                 }
+-                if (cache == null or !try cache.?.get(&b, "top", schema.out.items)) {
+-                    try b.top(&m.pl);
+-                    try b.dspark(&m.pl);
+-                    if (cache) |*c| c.put(&b, "top") catch |e| if (!quiet) std.log.warn("dsv41 prepared: top not written ({t})", .{e});
+-                }
+-                const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
+-                try m.weights.upload(&m.driver, &b);
+-                t_build += t1 - t0;
+-                t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+             }
+             @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
+             const ms = struct {
+@@ -371,8 +416,14 @@ pub const Model = struct {
+                     return @as(f64, @floatFromInt(ns)) / 1e6;
+                 }
+             }.of;
+-            if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++            if (!m.defer_weights) {
++                if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++            }
+         }
++        m.heavy = !m.defer_weights;
++        const all_ranks: u32 = if (world >= 32) 0xffffffff else (@as(u32, 1) << @as(u5, @intCast(world))) - 1;
++        m.resident_mask.store(if (m.heavy) all_ranks else 0, .seq_cst);
++        if (m.defer_weights) std.log.info("rank park: rank {d} booted parked; weights stay on disk until a completion; MemAvailable {d} MiB", .{ m.tcfg.rank, memAvailable() / (1024 * 1024) });
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+@@ -439,27 +490,15 @@ pub const Model = struct {
+         if ((try longpf.lazyEnv())) if (bp.sizes.fetchOrderedRemove(longpf.lazy_role)) |kv| {
+             pf.state(&m.f).long.lazy = .{ .bytes = kv.value };
+         };
+-        // TF_DSV41_EX_STACKS=1: the experts' suh / svh stacks read where the weights hold them (no second copy)
+-        if ((try ex_stacks.enabled())) _ = try ex_stacks.bind(&m.runner, &m.weights, &bp);
+-        // TF_DSV41_FORMS_INPLACE=1: the dense forms over their trellis (not a second copy), unless a program reads it
+-        if ((try forms_inplace.enabled())) {
+-            const ws = &pf.state(&m.f).k4ws.plan;
+-            _ = try forms_inplace.bind(gpa, &m.runner, &m.weights, if (ws.*) |*w| &.{ &bp, w } else &.{&bp});
+-        }
++        // Track every external role bound directly into `m.weights` so unpark re-binds them to the new GPU addresses.
++        try m.bindWeightRoles(&bp);
+         tr.plan(bp.totals());
+         try m.runner.bind(&bp);
+         tr.step("buffer plan", cuda.usage(false));
+-        const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
+-        for (bp.sizes.keys()) |role| {
+-            if (buffers.scopeOf(role) != .persistent) continue;
+-            var ra = std.heap.ArenaAllocator.init(gpa);
+-            defer ra.deinit();
+-            const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
+-            try m.f.upload(m.runner.addressOf(role).?, bytes);
+-        }
++        if (m.heavy) try m.uploadForms(&bp);
+         tr.step("forms", cuda.usage(false));
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+-        m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
++        if (m.heavy) m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+         // no size cap: a 1M limit + 2,048 rows is 538 MB
+         const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
+         try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
+@@ -469,6 +508,7 @@ pub const Model = struct {
+         m.f.engram = &m.host;
+         if (world > 1) m.f.link = &m.session.plan;
+         m.f.on_stop = .{ .ctx = &m.session, .run = announceStop };
++        m.f.on_park = .{ .ctx = m, .run = onPark };
+         const several_ok = m.slots == 1 or so.several;
+         if (so.enabled and m.f.kv != null and !several_ok)
+             if (!quiet) std.log.scoped(.dsv41).warn("sessions: off with {d} live slots (TF_DSV41_SESSION_SLOTS=1 opens them over every slot; the session-slots check has not run on hardware)", .{m.slots});
+@@ -499,6 +539,8 @@ pub const Model = struct {
+         if (m.slots > 1) try m.openRows(rows_cap, &bp);
+         // TF_DSV41_PREFILL_PIECES: two slots' CED prompts interleave, so the stash ring is a slot's own (swapped)
+         if ((try piecesEnv()) and m.slot_set != null and pf.state(&m.f).mode == .replay) try m.slot_set.?.swap(&bp, &@import("ced.zig").roles);
++        m.plan_keep = try gpa.create(buffers.Plan);
++        m.plan_keep.?.* = bp;
+         // sessions over several slots: the operations on the activated slot, the row windows' kept ids committed
+         if (m.sessions) |x| if (m.rows) |b| {
+             x.slot_set = m.slot_set;
+@@ -569,6 +611,182 @@ pub const Model = struct {
+         s.announceStop();
+     }
+ 
++    fn bindWeightRoles(m: *Model, bp: *const buffers.Plan) !void {
++        // Forget any previously tracked weight-backed external roles before re-binding to current addresses.
++        for (m.weight_bound_roles.items) |role| {
++            m.runner.forget(role);
++            m.gpa.free(role);
++        }
++        m.weight_bound_roles.clearRetainingCapacity();
++
++        var had: std.StringHashMapUnmanaged(void) = .empty;
++        defer had.deinit(m.gpa);
++        try had.ensureTotalCapacity(m.gpa, @intCast(m.runner.addrs.count()));
++        var it = m.runner.addrs.keyIterator();
++        while (it.next()) |k| had.putAssumeCapacity(k.*, {});
++
++        // TF_DSV41_EX_STACKS=1: expert suh/svh stacks read in place (only when weights are resident).
++        if (m.heavy and (try ex_stacks.enabled())) _ = try ex_stacks.bind(&m.runner, &m.weights, bp);
++        // TF_DSV41_FORMS_INPLACE=1: dense forms over their trellis (works on parked boot too via placeholder 0).
++        if ((try forms_inplace.enabled())) {
++            const ws = &pf.state(&m.f).k4ws.plan;
++            _ = try forms_inplace.bind(m.gpa, &m.runner, &m.weights, if (ws.*) |*w| &.{ bp, w } else &.{bp});
++        }
++
++        for (bp.sizes.keys()) |role| {
++            if (had.contains(role)) continue;
++            if (m.runner.addressOf(role) != null) {
++                try m.weight_bound_roles.append(m.gpa, try m.gpa.dupe(u8, role));
++            }
++        }
++    }
++
++    fn uploadForms(m: *Model, bp: *const buffers.Plan) !void {
++        const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
++        for (bp.sizes.keys()) |role| {
++            if (buffers.scopeOf(role) != .persistent) continue;
++            var ra = std.heap.ArenaAllocator.init(m.gpa);
++            defer ra.deinit();
++            const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
++            try m.f.upload(m.runner.addressOf(role).?, bytes);
++        }
++    }
++
++    fn dropCudaGraphs(m: *Model) void {
++        if (m.f.graphed) |g| g.cache.dropAll();
++        if (m.rows) |b| if (b.g) |*g| g.cache.dropAll();
++        if (m.pass) |p| if (p.dev) |d| d.cache.dropAll();
++        if (m.slot_pass) |sp| if (sp.dev) |d| d.cache.dropAll();
++    }
++
++    /// Fallback raw safetensors reload when TF_DSV41_RANK_PACK is unset (RANK_PACK=0).
++    fn uploadCheckpoint(m: *Model) !void {
++        const gpa = m.gpa;
++        const io = m.io;
++        const world: u32 = @intCast(m.session.comm().world());
++        const readers = try @import("core").checkpoint_read_ahead.optInReaders();
++        for (m.pl.layers) |*l| {
++            var reading: @import("core").checkpoint_read_ahead.Scope = .{};
++            defer reading.deinit();
++            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
++            defer b.deinit();
++            reading = try @import("cuda_load_prefetch.zig").begin(gpa, io, &m.pack, &m.cfg, l.index, readers);
++            try b.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
++            _ = try reading.check();
++            try m.weights.upload(&m.driver, &b);
++        }
++        {
++            var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
++            defer b.deinit();
++            try b.top(&m.pl);
++            try b.dspark(&m.pl);
++            try m.weights.upload(&m.driver, &b);
++        }
++        @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
++        try m.driver.synchronize();
++    }
++
++    pub fn loadParked(m: *Model) !void {
++        if (m.heavy) return;
++        try m.ctx.makeCurrent();
++        if (m.rank_pack_path) |rp_path| {
++            var rp = try rank_pack.openHeader(m.gpa, m.io, rp_path);
++            defer rp.deinit();
++            const st = try rank_pack_cuda.load(m.gpa, m.io, &m.weights, &m.driver, m.stream, &rp, m.rank_pack_threads, m.rank_pack_verify);
++            const secs = @as(f64, @floatFromInt(st.elapsed_ns)) / 1e9;
++            const gib = @as(f64, @floatFromInt(st.gpu_bytes)) / (1 << 30);
++            std.log.info("rank park: rank {d} reloaded rank-pack {s}: {d:.1} GiB in {d:.0} ms ({d:.2} GiB/s, O_DIRECT={})", .{
++                m.tcfg.rank,
++                rp_path,
++                gib,
++                secs * 1000.0,
++                if (secs > 0) gib / secs else 0.0,
++                st.direct_io,
++            });
++        } else {
++            try m.uploadCheckpoint();
++        }
++        m.heavy = true;
++        errdefer {
++            m.heavy = false;
++            m.weights.releaseDevice() catch {};
++        }
++        const bp = m.plan_keep orelse return error.ParkPlan;
++        try m.bindWeightRoles(bp);
++        try m.uploadForms(bp);
++        if (m.l2pf == null) m.l2pf = try l2pf_mod.install(m.gpa, &m.f, &m.weights);
++        if (m.pass) |p| if (p.needs_weights) try p.loadMarkov();
++        try m.driver.synchronize();
++        std.log.info("rank park: rank {d} loaded its weights again; MemAvailable {d} MiB", .{ m.tcfg.rank, memAvailable() / (1024 * 1024) });
++    }
++
++    fn maybeInitMarkovFp8(m: *Model) !void {
++        if (m.slot_pass) |sp| if (sp.dev) |dev| if (!dev.mk_fp8_on) {
++            const vshare = try @import("partition.zig").share(m.cfg.vocab, m.tcfg.rank, m.session.comm().world());
++            try dev.initMarkovFp8(&m.runner, vshare.len, m.cfg.vocab, m.cfg.dspark_markov_rank);
++        };
++    }
++
++    fn parkAgree(m: *Model, ok: bool) !bool {
++        const comm = m.session.comm();
++        if (comm.world() <= 1) return ok;
++        try comm.barrier();
++        var ag = try @import("graphs.zig").Agreement.init(&m.driver, comm, m.stream);
++        defer ag.deinit();
++        const a = ag.agree();
++        return try a.all(a.ctx, ok);
++    }
++
++    pub fn shedParked(m: *Model) !void {
++        if (!m.heavy) return;
++        try m.ctx.makeCurrent();
++        try m.ctx.synchronize();
++        m.dropCudaGraphs();
++        if (m.l2pf) |p| {
++            m.runner.l2pf = null;
++            p.deinit();
++            m.gpa.destroy(p);
++            m.l2pf = null;
++        }
++        try m.weights.releaseDevice();
++        if (m.rank_pack_path) |rp_path| {
++            dropFileCachePath(m.io, rp_path);
++        } else if (m.pack.files.items.len > 0) {
++            @import("core").checkpoint.cache.files(m.io, m.pack.dir, m.pack.files.items);
++        }
++        m.heavy = false;
++        try m.driver.synchronize();
++        std.log.info("rank park: rank {d} shed its weights; MemAvailable {d} MiB; the process stays up", .{ m.tcfg.rank, memAvailable() / (1024 * 1024) });
++    }
++
++    /// Rank 0's lane thread: instruct followers over the plan link, shed/reload local rank, agree across ranks, and update resident_mask.
++    pub fn parkRanks(m: *Model, mask: u32, reload: bool) !void {
++        const world: u32 = @intCast(m.session.comm().world());
++        const all_ranks: u32 = if (world >= 32) 0xffffffff else (@as(u32, 1) << @as(u5, @intCast(world))) - 1;
++        const bits = mask & all_ranks;
++        if (m.f.link != null) try @import("forward_follow.zig").sendPark(&m.f, reload, bits);
++        var local_ok = true;
++        const bit: u32 = @as(u32, 1) << @as(u5, @intCast(m.tcfg.rank));
++        if (bits & bit != 0) {
++            if (reload) {
++                m.loadParked() catch |err| {
++                    std.log.err("rank park: rank {d} loadParked failed ({t})", .{ m.tcfg.rank, err });
++                    local_ok = false;
++                };
++            } else {
++                m.shedParked() catch |err| {
++                    std.log.err("rank park: rank {d} shedParked failed ({t})", .{ m.tcfg.rank, err });
++                    local_ok = false;
++                };
++            }
++        }
++        const all_ok = try m.parkAgree(local_ok);
++        if (!all_ok) return error.ParkFailed;
++        if (reload and bits == all_ranks) try m.maybeInitMarkovFp8();
++        const now = m.resident_mask.load(.seq_cst);
++        m.resident_mask.store(if (reload) (now | bits) else (now & ~bits), .seq_cst);
++    }
++
+     pub fn close(m: *Model) void {
+         m.closeChecked() catch |err| {
+             if (!quiet) std.log.err("DeepSeek close incomplete ({t}); model, driver and allocation owner retained", .{err});
+@@ -605,6 +823,10 @@ pub const Model = struct {
+             gpa.destroy(p);
+         }
+         m.runner.deinit();
++        if (m.plan_keep) |p| gpa.destroy(p);
++        for (m.weight_bound_roles.items) |role| gpa.free(role);
++        m.weight_bound_roles.deinit(gpa);
++        if (m.rank_pack_path) |p| gpa.free(p);
+         m.aot.deinit();
+         m.pl.deinit();
+         m.pack.deinit();
+@@ -661,6 +883,9 @@ test "Draft state: failed model drain retains its context and allocation owner"
+     m.retained_next = null;
+     m.boot_complete = true;
+     m.dev_arena = null;
++    m.plan_keep = null;
++    m.rank_pack_path = null;
++    m.weight_bound_roles = .empty;
+     m.ctx = .{ .d = &m.driver, .handle = null, .device = 0 };
+     mock.fail_sync = true;
+     defer mock.fail_sync = false;
+@@ -669,3 +894,58 @@ test "Draft state: failed model drain retains its context and allocation owner"
+     try std.testing.expect(retained_models == m);
+     try std.testing.expectEqual(@as(usize, 0), mock.freed);
+ }
++
++fn parkBootWanted() bool {
++    const flag = std.c.getenv("TF_PARK_BOOT") orelse return false;
++    return std.mem.eql(u8, std.mem.span(flag), "1");
++}
++
++fn onPark(ctx: *anyopaque, reload: bool, mask: u32) anyerror!void {
++    const m: *Model = @ptrCast(@alignCast(ctx));
++    const world: u32 = @intCast(m.session.comm().world());
++    const all_ranks: u32 = if (world >= 32) 0xffffffff else (@as(u32, 1) << @as(u5, @intCast(world))) - 1;
++    const bits = mask & all_ranks;
++    var local_ok = true;
++    const bit: u32 = @as(u32, 1) << @as(u5, @intCast(m.tcfg.rank));
++    if (bits & bit != 0) {
++        if (reload) {
++            m.loadParked() catch |err| {
++                std.log.err("rank park: rank {d} loadParked failed ({t})", .{ m.tcfg.rank, err });
++                local_ok = false;
++            };
++        } else {
++            m.shedParked() catch |err| {
++                std.log.err("rank park: rank {d} shedParked failed ({t})", .{ m.tcfg.rank, err });
++                local_ok = false;
++            };
++        }
++    }
++    const all_ok = try m.parkAgree(local_ok);
++    // Keep the follower process up on failed park/unpark (rank 0 reports 500 to the caller).
++    if (all_ok and reload and bits == all_ranks) try m.maybeInitMarkovFp8();
++}
++
++fn memAvailable() u64 {
++    const fd = std.c.open("/proc/meminfo", .{}, @as(c_uint, 0));
++    if (fd < 0) return 0;
++    defer _ = std.c.close(fd);
++    var buf: [4096]u8 = undefined;
++    const n = std.c.read(fd, &buf, buf.len);
++    if (n <= 0) return 0;
++    const text = buf[0..@intCast(n)];
++    const key = "MemAvailable:";
++    const at = std.mem.indexOf(u8, text, key) orelse return 0;
++    var rest = text[at + key.len ..];
++    while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
++    var end: usize = 0;
++    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
++    const kb = std.fmt.parseInt(u64, rest[0..end], 10) catch return 0;
++    return kb * 1024;
++}
++
++fn dropFileCachePath(io: std.Io, path: []const u8) void {
++    if (@import("builtin").os.tag != .linux or path.len == 0) return;
++    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
++    defer file.close(io);
++    @import("core").checkpoint.cache.drop(file);
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index 6dc8e7a0..87522b45 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -42,6 +42,35 @@ pub const Weights = struct {
+         w.map.deinit(w.gpa);
+         w.* = undefined;
+     }
++    /// Shapes only: a parked boot records the plan's tensors with a null device pointer.
++    pub fn note(w: *Weights, b: *const named.Builder) !void {
++        try w.map.ensureUnusedCapacity(w.gpa, @intCast(b.out.items.len));
++        for (b.out.items) |n| {
++            if (w.map.contains(n.name)) return error.DuplicateWeight;
++            const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
++            var shape = n.shape;
++            var elems: usize = 1;
++            if (w.engram_shard_world > 1 and isPlainF32(n) and n.rank == 2 and std.mem.endsWith(u8, n.name, ".engram.wkv.plain")) {
++                const part = try @import("partition.zig").share(@intCast(n.shape[0]), w.engram_shard_rank, w.engram_shard_world);
++                shape[0] = part.len;
++            }
++            for (shape[0..n.rank]) |d| elems = try std.math.mul(usize, elems, d);
++            const len = try std.math.mul(usize, elems, dkind.size());
++            const key = try w.gpa.dupe(u8, n.name);
++            w.map.putAssumeCapacity(key, .{ .ptr = 0, .len = len, .kind = dkind, .sha256 = @splat(0), .shape = shape, .rank = n.rank });
++        }
++    }
++
++    /// Free all device weight buffers while keeping tensor names/shapes intact (`ptr = 0`) so `m.widths` stays valid.
++    pub fn releaseDevice(w: *Weights) !void {
++        try w.finish();
++        for (w.bufs.items) |*buf| buf.free();
++        w.bufs.clearRetainingCapacity();
++        var it = w.map.valueIterator();
++        while (it.next()) |t| t.ptr = 0;
++        w.bytes = 0;
++        w.dirty = false;
++    }
+     /// A failure closes admission. Host copy sources and device buffers remain owned until a successful drain.
+     pub fn upload(w: *Weights, d: *const cuda.Driver, b: *const named.Builder) !void {
+         if (w.poisoned) return error.UploadPoisoned;
+@@ -101,7 +130,9 @@ pub const Weights = struct {
+     fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
+         var total: usize = 0;
+         for (items, 0..) |n, i| {
+-            if (w.map.contains(n.name)) return error.DuplicateWeight;
++            if (w.map.get(n.name)) |have| {
++                if (have.ptr != 0) return error.DuplicateWeight;
++            }
+             for (items[0..i]) |old| if (std.mem.eql(u8, old.name, n.name)) return error.DuplicateWeight;
+             total = try std.math.add(usize, total, try w.devLen(n));
+         }
+@@ -109,6 +140,7 @@ pub const Weights = struct {
+         try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
+         try w.bufs.ensureUnusedCapacity(w.gpa, 1);
+         var keys: [2][]u8 = undefined;
++        var reuse = [2]bool{ false, false };
+         var made: usize = 0;
+         var published = false;
+         errdefer if (!published) {
+@@ -130,11 +162,16 @@ pub const Weights = struct {
+             const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
+             var shape = n.shape;
+             if (sl) |s| shape[0] = s.rows;
+-            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank });
++            const rec: Tensor = .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank };
++            if (w.map.getPtr(n.name)) |slot| {
++                slot.* = rec;
++                reuse[i] = true;
++            } else w.map.putAssumeCapacity(keys[i], rec);
+             offset += dlen;
+         }
+         w.bytes = held;
+         published = true;
++        for (reuse[0..made], keys[0..made]) |reused, key| if (reused) w.gpa.free(key);
+         offset = 0;
+         for (items) |n| {
+             if (isPlainF32(n)) {
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 83b4aba4..c5056e7f 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -88,6 +88,9 @@ pub const Lanes = struct {
+     spec: ?spec_mod.Spec = null,
+     /// each slot's stream state (null: free)
+     by_slot: []?*St,
++    park_fn: ?*const fn (*anyopaque, u32, bool) anyerror!void = null,
++    park_ctx: ?*anyopaque = null,
++    resident_fn: ?*const fn (*anyopaque) u32 = null,
+     retired: [16]bool = @splat(false),
+     release_requested: [16]bool = @splat(false),
+     pub const init = @import("lane_owner.zig").init;
+@@ -105,7 +108,19 @@ pub const Lanes = struct {
+         return .{ .ptr = x, .vtable = if (pieces) &vtable_pieces else &vtable };
+     }
+ 
+-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .first_masked = firstMasked, .first_row = firstRow };
++    const vtable: be.Backend.VTable = .{ .prefill = prefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .probabilities = probabilities, .tree = heldTree, .held = heldChain, .release = release, .park_ranks = parkRanks, .resident_ranks = residentRanks, .first_masked = firstMasked, .first_row = firstRow };
++
++    fn parkRanks(ptr: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        const x: *Lanes = @ptrCast(@alignCast(ptr));
++        const f = x.park_fn orelse return error.Unsupported;
++        try f(x.park_ctx orelse return error.Unsupported, mask, reload);
++    }
++
++    fn residentRanks(ptr: *anyopaque) u32 {
++        const x: *Lanes = @ptrCast(@alignCast(ptr));
++        const f = x.resident_fn orelse return 0;
++        return f(x.park_ctx orelse return 0);
++    }
+     /// a target that runs prompts in pieces (iface.Target begin / piece / finish): the round planner may use them
+     const vtable_pieces: be.Backend.VTable = blk: {
+         var v = vtable;
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 366d8cf9..dc381b97 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -265,7 +265,7 @@ pub const Dev = struct {
+         var s_buf: ?cuda.DeviceBuffer = null;
+         errdefer if (s_buf) |*b| b.free();
+         var local_ok = (want and x.mk_full > 0 and vocab_shard > 0 and mk_rank == 256 and
+-            kf.ds_markov_pack_fp8 != null and kf.ds_markov_scores_full_fp8 != null and mw2 != null);
++            kf.ds_markov_pack_fp8 != null and kf.ds_markov_scores_full_fp8 != null and mw2 != null and mw2.?.ptr != 0);
+         const q_bytes = vocab_shard * mk_rank;
+         const s_bytes = ((vocab_shard + 31) / 32) * (mk_rank / 32);
+         if (local_ok) {
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index de78c54d..ccb79a9c 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -62,6 +62,8 @@ pub const GpuPass = struct {
+     begun_dev: bool = false,
+     prev_ext: ?fwd.Forward.Ext = null,
+     stats: struct { device_starts: u64 = 0, device_dropped: u64 = 0 } = .{},
++    /// TF_PARK_BOOT left the markov tables on disk. loadMarkov fills them once the checkpoint loads.
++    needs_weights: bool = false,
+ 
+     /// The buffer roles DSpark adds to the forward's plan (call before Runner.bind).
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, ingest_rows: u32) !void {
+@@ -134,9 +136,12 @@ pub const GpuPass = struct {
+         try @import("construction.zig").attach(f, x, Drop.run);
+         registered = true;
+         errdefer @import("construction.zig").failed(f, x);
+-        try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
+-        try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
+-        if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
++        const parked = if (r.weights.get("dspark.markov.w1")) |t| t.ptr == 0 else false;
++        if (parked) x.needs_weights = true else {
++            try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(w1));
++            try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(w2));
++            if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
++        }
+         x.pass_calls = try emit.emitPass(x.arena.allocator(), cfg, f.widths, f.opts, n);
+         x.head = x.pass_calls.len;
+         for (x.pass_calls, 0..) |c, i| if (std.mem.eql(u8, c.name, "glue.ds_out")) {
+@@ -204,6 +209,14 @@ pub const GpuPass = struct {
+         gpa.destroy(x);
+     }
+ 
++    pub fn loadMarkov(x: *GpuPass) !void {
++        const r = x.f.runner;
++        try fetch(r, "dspark.markov.w1", std.mem.sliceAsBytes(x.w1));
++        try fetch(r, "dspark.markov.w2", std.mem.sliceAsBytes(x.w2));
++        if (x.conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
++        x.needs_weights = false;
++    }
++
+     fn fetch(r: *run.Runner, name: []const u8, out: []u8) !void {
+         const t = r.weights.get(name) orelse return error.NoWeight;
+         if (t.len < out.len) return error.NoWeight;
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ed8a9682..86c13333 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -129,6 +129,8 @@ pub const Forward = struct {
+     ext: ?Ext = null,
+     /// rank 0's clean stop of every rank (model.zig: the TP session's announceStop), run by `stop`
+     on_stop: ?struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) void } = null,
++    /// A follower's park or reload while the plan link stays up (rank park). Null on a process that never follows.
++    on_park: ?struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, reload: bool, mask: u32) anyerror!void } = null,
+     pf_switch: ?PfSwitch = null, // several live slots: a multi-segment prefill run's slot switch; null: one slot
+     pf_stash: ?PfStash = null, // the CED stash ring made the current slot's before a stash step (swapped lazily)
+     /// the multi-segment prefill run in flight (forward_prefill.promptMulti; its glue reads it), null outside one
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 14a5da87..d9203f7a 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -12,6 +12,13 @@ pub const op_window: i64 = 1;
+ pub const op_greedy: i64 = 2;
+ pub const op_keep: i64 = 3;
+ pub const op_stop: i64 = 4;
++/// 70: [op, reload, mask] shed or reload weights without leaving the plan link.
++pub const op_park: i64 = 70;
++
++pub fn sendPark(f: *Forward, reload: bool, mask: u32) !void {
++    if (f.link == null or !f.leads()) return;
++    try f.link.?.send(&.{ op_park, @intFromBool(reload), @as(i64, mask) });
++}
+ pub const op_ds_ingest: i64 = 5;
+ pub const op_ds_propose: i64 = 6;
+ pub const op_prefill: i64 = 7;
+@@ -284,6 +291,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             if (msg.len != 2 or msg[1] < 0) return error.BadPlan;
+             try f.followCalib(@intCast(msg[1]));
+         },
++        op_park => {
++            if (msg.len < 3 or msg[2] < 0) return error.BadPlan;
++            if (f.on_park) |p| try p.run(p.ctx, msg[1] != 0, @intCast(msg[2]));
++        },
+         op_stop => return true,
+         op_sess_save => {
+             const x = f.sess orelse return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/rank_pack_cuda.zig b/zig/src/families/deepseek_v41/rank_pack_cuda.zig
+index db673b56..ab3a02ea 100644
+--- a/zig/src/families/deepseek_v41/rank_pack_cuda.zig
++++ b/zig/src/families/deepseek_v41/rank_pack_cuda.zig
+@@ -63,6 +63,28 @@ const RingSlot = struct {
+     copy_seq: u64 = 0,
+ };
+ 
++/// Populates `w.map` with shape-only entries (`ptr = 0`) from a `.tfrank` header for `TF_PARK_BOOT=1`.
++/// Zero GPU memory allocated; keeps tensor keys stable across subsequent unpark/park cycles.
++pub fn noteHeader(w: *load_weights.Weights, parsed: *const rank_pack.Parsed) !void {
++    try w.map.ensureUnusedCapacity(w.gpa, @intCast(parsed.tensors.len));
++    for (parsed.tensors) |t| {
++        const name = parsed.tensorName(t);
++        if (w.map.contains(name)) return error.DuplicateWeight;
++        const key = try w.gpa.dupe(u8, name);
++        errdefer w.gpa.free(key);
++        var shape: [4]usize = undefined;
++        for (&shape, t.shape) |*dst, s| dst.* = @intCast(s);
++        w.map.putAssumeCapacity(key, .{
++            .ptr = 0,
++            .len = @intCast(t.byte_len),
++            .kind = @enumFromInt(t.kind),
++            .sha256 = @splat(0),
++            .shape = shape,
++            .rank = t.rank,
++        });
++    }
++}
++
+ /// Allocates all GPU slabs, registers every tensor view in `w.map`, and streams all slab bytes
+ /// from `parsed.path` into GPU memory using `threads` parallel O_DIRECT readers overlapped with
+ /// async HtoD DMA transfers through a bounded 128 MiB pinned ring.
+@@ -97,20 +119,25 @@ pub fn load(
+ 
+     for (parsed.tensors) |t| {
+         const name = parsed.tensorName(t);
+-        if (w.map.contains(name)) return error.DuplicateWeight;
+-        const key = try w.gpa.dupe(u8, name);
+-        errdefer w.gpa.free(key);
+         const slab_buf = w.bufs.items[slab_base_buf_idx + t.slab_idx];
+         var shape: [4]usize = undefined;
+         for (&shape, t.shape) |*dst, s| dst.* = @intCast(s);
+-        w.map.putAssumeCapacity(key, .{
++        const rec: load_weights.Tensor = .{
+             .ptr = slab_buf.ptr + t.slab_offset,
+             .len = @intCast(t.byte_len),
+             .kind = @enumFromInt(t.kind),
+             .sha256 = @splat(0),
+             .shape = shape,
+             .rank = t.rank,
+-        });
++        };
++        if (w.map.getPtr(name)) |slot| {
++            if (slot.ptr != 0) return error.DuplicateWeight;
++            slot.* = rec;
++        } else {
++            const key = try w.gpa.dupe(u8, name);
++            errdefer w.gpa.free(key);
++            w.map.putAssumeCapacity(key, rec);
++        }
+     }
+     w.bytes = try std.math.add(usize, w.bytes, added_bytes);
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..e0de2096 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -121,13 +121,17 @@ pub const Served = struct {
+         var cal = try calib_env.load(gpa, io, knobs, want, 64);
+         defer if (cal.path) |p| gpa.free(p);
+         if (cal.source == .measure) {
+-            errdefer cal.costs.deinit(gpa);
+-            const got = try calib_gpu.boot(gpa, io, m, dir, knobs, want);
+-            cal.costs.deinit(gpa);
+-            cal.costs = got.costs;
+-            cal.source = .measured;
+-            if (cal.path) |p| gpa.free(p);
+-            cal.path = got.path;
++            if (!m.heavy) {
++                std.log.info("rank park: skipping GPU calibration on parked boot", .{});
++            } else {
++                errdefer cal.costs.deinit(gpa);
++                const got = try calib_gpu.boot(gpa, io, m, dir, knobs, want);
++                cal.costs.deinit(gpa);
++                cal.costs = got.costs;
++                cal.source = .measured;
++                if (cal.path) |p| gpa.free(p);
++                cal.path = got.path;
++            }
+         }
+         s.costs = cal.costs;
+         std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
+@@ -151,6 +155,9 @@ pub const Served = struct {
+         const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
++        s.x.park_fn = parkModel;
++        s.x.park_ctx = m;
++        s.x.resident_fn = residentModel;
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+@@ -349,6 +356,16 @@ pub const Served = struct {
+         try m.ctx.makeCurrent();
+     }
+ 
++    fn parkModel(ctx: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        const m: *model.Model = @ptrCast(@alignCast(ctx));
++        try m.parkRanks(mask, reload);
++    }
++
++    fn residentModel(ctx: *anyopaque) u32 {
++        const m: *model.Model = @ptrCast(@alignCast(ctx));
++        return m.resident_mask.load(.seq_cst);
++    }
++
+     pub fn engine(s: *Served) api.Engine {
+         return s.rec.engine();
+     }
+@@ -462,8 +479,8 @@ pub const Recorder = struct {
+         r.gpa.destroy(x);
+     }
+ 
+-    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory };
+-    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall };
++    const plain_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .park_ranks = parkRanks, .resident_ranks = residentRanks };
++    const stall_vtable: api.Engine.VTable = .{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory, .configure_stall = configureStall, .park_ranks = parkRanks, .resident_ranks = residentRanks };
+ 
+     pub fn engine(r: *Recorder) api.Engine {
+         if (r.path == null) return r.inner;
+@@ -491,6 +508,14 @@ pub const Recorder = struct {
+         return r.inner.vtable.configure_stall.?(r.inner.ctx, config);
+     }
+ 
++    fn parkRanks(ctx: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        return self(ctx).inner.parkRanks(mask, reload);
++    }
++
++    fn residentRanks(ctx: *anyopaque) u32 {
++        return self(ctx).inner.residentRanks();
++    }
++
+     fn submit(ctx: *anyopaque, id: api.Id, request: *const api.Request, sink: api.Sink) api.SubmitError!void {
+         const r = self(ctx);
+         const x = r.gpa.create(Rec) catch return error.Busy;
+diff --git a/zig/src/server/auth.zig b/zig/src/server/auth.zig
+index 404d0670..85fa5b4a 100644
+--- a/zig/src/server/auth.zig
++++ b/zig/src/server/auth.zig
+@@ -282,6 +282,8 @@ fn isSpace(cp: u21) bool {
+ pub fn gated(raw_path: []const u8, metrics_open: bool) bool {
+     const path = routePath(raw_path);
+     if (path.len == 0 or std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/slide") or publicAsset(path)) return false;
++    // Rank-park admin routes enforce their own TF_PARK_TOKEN bearer gate (404 when unset).
++    if (std.mem.eql(u8, path, "/admin/resident") or std.mem.eql(u8, path, "/admin/park") or std.mem.eql(u8, path, "/admin/unpark") or std.mem.eql(u8, path, "/admin/lock") or std.mem.eql(u8, path, "/admin/unlock")) return false;
+     if (metrics_open and (std.mem.eql(u8, path, "/metrics") or std.mem.eql(u8, path, "/v1/metrics") or std.mem.eql(u8, path, "/v1/load"))) return false;
+     return true;
+ }
+diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
+new file mode 100644
+index 00000000..b31c893e
+--- /dev/null
++++ b/zig/src/server/rank_park.zig
+@@ -0,0 +1,379 @@
++//! Token-protected rank park API (GLM-5.3-Flash compatible):
++//! - GET  /admin/resident -> {"resident_mask":N,"generating":N,"lock":true|false}
++//! - POST /admin/park     -> shed weights on named ranks, keeping process/CUDA/RoCE/NCCL up
++//! - POST /admin/unpark   -> reload weights on named ranks (via .tfrank parallel O_DIRECT when active)
++//! - POST /admin/lock     -> acquire holder lock (4h stale timeout, re-entrant for same holder)
++//! - POST /admin/unlock   -> release holder lock
++//! A text generation request automatically parks configured peers and reloads missing ranks when TF_PARK_AUTO!=0.
++const std = @import("std");
++const http_conn = @import("http_conn.zig");
++const http_body = @import("http_body.zig");
++const policy = @import("rank_park_policy.zig");
++const Server = @import("server.zig").Server;
++const Conn = http_conn.Conn;
++const Allocator = std.mem.Allocator;
++
++const state = struct {
++    var flag: std.atomic.Value(u8) = .init(0);
++    var holder: [64]u8 = undefined;
++    var holder_len: usize = 0;
++    var held_at: i64 = 0;
++    var depth: u32 = 0;
++    var admits: u32 = 0;
++};
++
++pub const Guard = struct { held: bool = false };
++
++pub fn prepare(srv: *Server) !Guard {
++    if (!enabled()) {
++        if (!autoLoad() or !std.mem.eql(u8, env("TF_PARK_BOOT"), "1")) return .{};
++        const need = neededMask() catch return .{};
++        const miss = policy.missing(srv.engine.residentRanks(), need);
++        if (miss == 0) return .{};
++        if (srv.generating.load(.seq_cst) != 0) return error.Busy;
++        try srv.engine.parkRanks(miss, true);
++        return .{};
++    }
++    const name = holderName();
++    try lockAcquire(name);
++    errdefer lockRelease(name);
++    const need = try neededMask();
++    spinIn();
++    state.admits += 1;
++    const cur_admits = state.admits;
++    spinOut();
++    errdefer {
++        spinIn();
++        if (state.admits > 0) state.admits -= 1;
++        spinOut();
++    }
++    const miss = policy.missing(srv.engine.residentRanks(), need);
++    if (miss != 0) {
++        if (!autoLoad()) return error.Parked;
++        if (srv.generating.load(.seq_cst) != 0 or cur_admits > 1) return error.Busy;
++        try parkPeers(srv, need);
++        try srv.engine.parkRanks(miss, true);
++    }
++    return .{ .held = true };
++}
++
++pub fn finish(g: Guard) void {
++    if (!g.held) return;
++    spinIn();
++    if (state.admits > 0) state.admits -= 1;
++    spinOut();
++    lockRelease(holderName());
++}
++
++pub fn resident(srv: *Server, conn: *Conn, a: Allocator) void {
++    _ = a;
++    if (!gate(conn)) return;
++    const gen = @max(srv.generating.load(.seq_cst), admitsNow());
++    var buf: [512]u8 = undefined;
++    const body = std.fmt.bufPrint(&buf, "{{\"resident_mask\":{d},\"generating\":{d},\"lock\":{s}}}", .{
++        srv.engine.residentRanks(),
++        gen,
++        if (lockHeld()) "true" else "false",
++    }) catch return;
++    conn.sendJson(200, body);
++}
++
++pub fn postPark(srv: *Server, conn: *Conn, a: Allocator, reload: bool) void {
++    if (!gate(conn)) return;
++    const read = http_body.read(conn, a, 64 * 1024) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"park body unreadable\",\"type\":\"invalid_request_error\"}}");
++    };
++    const body = switch (read) {
++        .ok => |b| b,
++        .refused => return conn.sendJson(400, "{\"error\":{\"message\":\"park body refused\",\"type\":\"invalid_request_error\"}}"),
++    };
++    var names: [8][]const u8 = undefined;
++    const nodes = policy.jsonStrings(body, &names) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"park body needs a nodes array\",\"type\":\"invalid_request_error\"}}");
++    };
++    var map_buf: [8]policy.Node = undefined;
++    const map = readMap(&map_buf) catch {
++        return conn.sendJson(500, "{\"error\":{\"message\":\"TF_PARK_RANK_NODES is unset or malformed\",\"type\":\"server_error\"}}");
++    };
++    const mask = policy.maskOf(nodes, map) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"unknown park node\",\"type\":\"invalid_request_error\"}}");
++    };
++    if (srv.generating.load(.seq_cst) != 0 or admitsNow() != 0) return retry(conn);
++    const who = holderField(body) orelse "peer";
++    lockAcquire(who) catch return retry(conn);
++    defer lockRelease(who);
++    srv.engine.parkRanks(mask, reload) catch {
++        return conn.sendJson(500, "{\"error\":{\"message\":\"rank park failed; the process is still up\",\"type\":\"server_error\"}}");
++    };
++    var buf: [256]u8 = undefined;
++    const reply = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"mask\":{d},\"resident_mask\":{d},\"mem_available\":{d}}}", .{
++        mask,
++        srv.engine.residentRanks(),
++        memAvailable(),
++    }) catch return;
++    conn.sendJson(200, reply);
++}
++
++pub fn postLock(conn: *Conn, a: Allocator, acquire: bool) void {
++    if (!gate(conn)) return;
++    const read = http_body.read(conn, a, 4096) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"lock body unreadable\",\"type\":\"invalid_request_error\"}}");
++    };
++    const body = switch (read) {
++        .ok => |b| b,
++        .refused => return conn.sendJson(400, "{\"error\":{\"message\":\"lock body refused\",\"type\":\"invalid_request_error\"}}"),
++    };
++    const name = holderField(body) orelse "peer";
++    if (acquire) {
++        lockAcquire(name) catch return retry(conn);
++        conn.sendJson(200, "{\"ok\":true}");
++    } else {
++        lockRelease(name);
++        conn.sendJson(200, "{\"ok\":true}");
++    }
++}
++
++fn spinIn() void {
++    while (state.flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
++}
++
++fn spinOut() void {
++    state.flag.store(0, .release);
++}
++
++fn admitsNow() u32 {
++    spinIn();
++    defer spinOut();
++    return state.admits;
++}
++
++fn configured() bool {
++    return env("TF_PARK_TOKEN").len > 0;
++}
++
++fn enabled() bool {
++    return configured() and env("TF_PARK_NODES").len > 0;
++}
++
++fn autoLoad() bool {
++    return !std.mem.eql(u8, env("TF_PARK_AUTO"), "0");
++}
++
++fn gate(conn: *Conn) bool {
++    if (!configured()) {
++        conn.sendJson(404, "{\"error\":{\"message\":\"unknown path\",\"type\":\"invalid_request_error\"}}");
++        return false;
++    }
++    if (!authed(conn)) {
++        conn.sendJson(401, "{\"error\":{\"message\":\"park token required\",\"type\":\"authentication_error\"}}");
++        return false;
++    }
++    return true;
++}
++
++fn authed(conn: *Conn) bool {
++    const token = env("TF_PARK_TOKEN");
++    const header = conn.header("Authorization") orelse return false;
++    const prefix = "Bearer ";
++    if (!std.mem.startsWith(u8, header, prefix)) return false;
++    return std.mem.eql(u8, header[prefix.len..], token);
++}
++
++fn holderName() []const u8 {
++    const name = env("TF_PARK_HOLDER");
++    return if (name.len == 0) "deepseek" else name;
++}
++
++fn neededMask() !u32 {
++    var map_buf: [8]policy.Node = undefined;
++    const map = try readMap(&map_buf);
++    var names: [8][]const u8 = undefined;
++    var n: usize = 0;
++    var parts = std.mem.splitScalar(u8, env("TF_PARK_NODES"), ',');
++    while (parts.next()) |part| {
++        const item = std.mem.trim(u8, part, " \t");
++        if (item.len == 0) continue;
++        if (n >= names.len) return error.TooManyNodes;
++        names[n] = item;
++        n += 1;
++    }
++    return policy.maskOf(names[0..n], map);
++}
++
++fn readMap(buf: []policy.Node) ![]policy.Node {
++    const text = env("TF_PARK_RANK_NODES");
++    if (text.len == 0) return error.BadMap;
++    return policy.parseMap(text, buf);
++}
++
++fn parkPeers(srv: *Server, need: u32) !void {
++    const peers = env("TF_PARK_PEERS");
++    if (peers.len == 0) return;
++    var map_buf: [8]policy.Node = undefined;
++    const map = try readMap(&map_buf);
++    var body_buf: [384]u8 = undefined;
++    const body = try nodesBody(&body_buf, map, need);
++    var parts = std.mem.splitScalar(u8, peers, ',');
++    while (parts.next()) |part| {
++        const base = std.mem.trim(u8, part, " \t");
++        if (base.len == 0) continue;
++        try postPeer(srv, base, body);
++    }
++}
++
++fn nodesBody(buf: []u8, map: []const policy.Node, need: u32) ![]u8 {
++    var n: usize = 0;
++    const head = "{\"nodes\":[";
++    if (head.len > buf.len) return error.NoSpace;
++    @memcpy(buf[0..head.len], head);
++    n = head.len;
++    var first = true;
++    for (map) |node| if (need & (@as(u32, 1) << node.rank) != 0) {
++        if (!first) {
++            if (n + 1 > buf.len) return error.NoSpace;
++            buf[n] = ',';
++            n += 1;
++        }
++        first = false;
++        if (n + node.name.len + 2 > buf.len) return error.NoSpace;
++        buf[n] = '"';
++        n += 1;
++        @memcpy(buf[n..][0..node.name.len], node.name);
++        n += node.name.len;
++        buf[n] = '"';
++        n += 1;
++    };
++    const tail = std.fmt.bufPrint(buf[n..], "],\"holder\":\"{s}\"}}", .{holderName()}) catch return error.NoSpace;
++    return buf[0 .. n + tail.len];
++}
++
++fn postPeer(srv: *Server, base: []const u8, body: []u8) !void {
++    var url_buf: [384]u8 = undefined;
++    const url = std.fmt.bufPrint(&url_buf, "{s}/admin/park", .{std.mem.trimEnd(u8, base, "/")}) catch return error.BadPeer;
++    var client: std.http.Client = .{ .allocator = srv.gpa, .io = srv.io };
++    defer client.deinit();
++    const token = env("TF_PARK_TOKEN");
++    var auth_buf: [160]u8 = undefined;
++    const auth: std.http.Client.Request.Headers.Value = if (token.len == 0) .omit else .{ .override = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token}) catch return error.BadPeer };
++    var attempt: u8 = 0;
++    while (attempt < 100) : (attempt += 1) {
++        const uri = std.Uri.parse(url) catch return error.BadPeer;
++        var req = client.request(.POST, uri, .{
++            .keep_alive = false,
++            .redirect_behavior = .unhandled,
++            .headers = .{
++                .accept_encoding = .{ .override = "identity" },
++                .content_type = .{ .override = "application/json" },
++                .authorization = auth,
++            },
++        }) catch {
++            std.log.info("rank park: peer {s} is not up; leaving it", .{base});
++            return;
++        };
++        defer req.deinit();
++        req.sendBodyComplete(body) catch {
++            std.log.info("rank park: peer {s} is not up; leaving it", .{base});
++            return;
++        };
++        var resp = req.receiveHead(&.{}) catch {
++            std.log.info("rank park: peer {s} is not up; leaving it", .{base});
++            return;
++        };
++        const code = @backingInt(resp.head.status);
++        var transfer: [4096]u8 = undefined;
++        const reader = resp.reader(&transfer);
++        const reply = reader.allocRemaining(srv.gpa, .limited(1 << 20)) catch null;
++        if (reply) |owned| srv.gpa.free(owned);
++        if (code == 200) return;
++        if (code == 409 or code == 503) {
++            std.Io.sleep(srv.io, .fromMilliseconds(3000), .awake) catch {};
++            continue;
++        }
++        std.log.warn("rank park: peer {s} returned {d}", .{ base, code });
++        return error.PeerParkFailed;
++    }
++    return error.PeerBusy;
++}
++
++fn lockAcquire(name: []const u8) !void {
++    spinIn();
++    defer spinOut();
++    const now = nowMs();
++    const same = state.holder_len > 0 and std.mem.eql(u8, state.holder[0..state.holder_len], name);
++    const stale = state.holder_len > 0 and now - state.held_at > 4 * 60 * 60 * 1000;
++    if (state.holder_len != 0 and !same and !stale) return error.Busy;
++    if (!same or stale) {
++        const copied = @min(name.len, state.holder.len);
++        @memcpy(state.holder[0..copied], name[0..copied]);
++        state.holder_len = copied;
++        state.depth = 1;
++    } else state.depth += 1;
++    state.held_at = now;
++}
++
++fn lockRelease(name: []const u8) void {
++    spinIn();
++    defer spinOut();
++    if (state.holder_len == 0) return;
++    if (!std.mem.eql(u8, state.holder[0..state.holder_len], name)) return;
++    if (state.depth > 0) state.depth -= 1;
++    if (state.depth == 0) state.holder_len = 0;
++}
++
++fn lockHeld() bool {
++    spinIn();
++    defer spinOut();
++    return state.holder_len > 0;
++}
++
++fn holderField(body: []const u8) ?[]const u8 {
++    const key = "\"holder\":\"";
++    const at = std.mem.indexOf(u8, body, key) orelse return null;
++    const start = at + key.len;
++    const end = std.mem.indexOfScalarPos(u8, body, start, '"') orelse return null;
++    return body[start..end];
++}
++
++const wall = struct {
++    const Ts = extern struct { sec: i64, nsec: i64 };
++    extern "c" fn clock_gettime(clk: i32, ts: *Ts) i32;
++};
++
++fn nowMs() i64 {
++    var ts: wall.Ts = undefined;
++    if (wall.clock_gettime(0, &ts) != 0) return 0;
++    return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
++}
++
++fn env(name: [*:0]const u8) []const u8 {
++    const v = std.c.getenv(name) orelse return "";
++    return std.mem.span(v);
++}
++
++/// Admin busy reply (503 + Retry-After: 5).
++pub fn retry(conn: *Conn) void {
++    conn.sendJsonWith(503, "{\"error\":{\"message\":\"the sparks are busy; retry\",\"type\":\"server_error\"}}", &.{.{ "Retry-After", "5" }});
++}
++
++/// Chat/completion parked-or-busy reply (503 + Retry-After: 5, matching GLM-5.3-Flash & llmodem).
++pub fn retryChat(conn: *Conn) void {
++    conn.sendJsonWith(503, "{\"error\":{\"message\":\"model ranks are parked or the sparks are busy; retry\",\"type\":\"server_error\"}}", &.{.{ "Retry-After", "5" }});
++}
++
++fn memAvailable() u64 {
++    const fd = std.c.open("/proc/meminfo", .{}, @as(c_uint, 0));
++    if (fd < 0) return 0;
++    defer _ = std.c.close(fd);
++    var buf: [4096]u8 = undefined;
++    const n = std.c.read(fd, &buf, buf.len);
++    if (n <= 0) return 0;
++    const text = buf[0..@intCast(n)];
++    const key = "MemAvailable:";
++    const at = std.mem.indexOf(u8, text, key) orelse return 0;
++    var rest = text[at + key.len ..];
++    while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
++    var end: usize = 0;
++    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
++    const kb = std.fmt.parseInt(u64, rest[0..end], 10) catch return 0;
++    return kb * 1024;
++}
+diff --git a/zig/src/server/rank_park_policy.zig b/zig/src/server/rank_park_policy.zig
+new file mode 100644
+index 00000000..212b81db
+--- /dev/null
++++ b/zig/src/server/rank_park_policy.zig
+@@ -0,0 +1,83 @@
++//! Which ranks a park request names. No GPU and no server state, so `zig test` covers it.
++const std = @import("std");
++
++pub const Node = struct { rank: u5, name: []const u8 };
++
++pub fn maskOf(want: []const []const u8, map: []const Node) !u32 {
++    var bits: u32 = 0;
++    for (want) |name| {
++        var found = false;
++        for (map) |node| if (std.mem.eql(u8, node.name, name)) {
++            bits |= @as(u32, 1) << node.rank;
++            found = true;
++        };
++        if (!found) return error.UnknownNode;
++    }
++    return bits;
++}
++
++pub fn missing(resident: u32, need: u32) u32 {
++    return need & ~resident;
++}
++
++/// `0=spark-sgta,1=spark-s0` into `out`.
++pub fn parseMap(text: []const u8, out: []Node) ![]Node {
++    var n: usize = 0;
++    var parts = std.mem.splitScalar(u8, text, ',');
++    while (parts.next()) |part| {
++        const item = std.mem.trim(u8, part, " \t");
++        if (item.len == 0) continue;
++        const eq = std.mem.indexOfScalar(u8, item, '=') orelse return error.BadMap;
++        const rank = std.fmt.parseInt(u5, item[0..eq], 10) catch return error.BadMap;
++        const name = item[eq + 1 ..];
++        if (name.len == 0) return error.BadMap;
++        if (n >= out.len) return error.TooManyNodes;
++        out[n] = .{ .rank = rank, .name = name };
++        n += 1;
++    }
++    if (n == 0) return error.BadMap;
++    return out[0..n];
++}
++
++/// Quoted strings inside the first JSON array. The park body is `{"nodes":["spark-s0"]}`.
++pub fn jsonStrings(body: []const u8, out: [][]const u8) ![][]const u8 {
++    const open = std.mem.indexOfScalar(u8, body, '[') orelse return error.BadJson;
++    const close = std.mem.indexOfScalarPos(u8, body, open, ']') orelse return error.BadJson;
++    var n: usize = 0;
++    var i: usize = open + 1;
++    const list = body[0..close];
++    while (i < list.len) : (i += 1) {
++        if (list[i] != '"') continue;
++        const start = i + 1;
++        const end = std.mem.indexOfScalarPos(u8, list, start, '"') orelse return error.BadJson;
++        if (n >= out.len) return error.TooManyNodes;
++        out[n] = list[start..end];
++        n += 1;
++        i = end;
++    }
++    return out[0..n];
++}
++
++test "spark-s0 is rank 1 and both nodes are both bits" {
++    const map = [_]Node{ .{ .rank = 0, .name = "spark-sgta" }, .{ .rank = 1, .name = "spark-s0" } };
++    try std.testing.expectEqual(@as(u32, 0b10), try maskOf(&.{"spark-s0"}, &map));
++    try std.testing.expectEqual(@as(u32, 0b11), try maskOf(&.{ "spark-sgta", "spark-s0" }, &map));
++    try std.testing.expectError(error.UnknownNode, maskOf(&.{"other"}, &map));
++}
++
++test "a parked rank 1 is the only rank a later load needs" {
++    try std.testing.expectEqual(@as(u32, 0b10), missing(0b01, 0b11));
++    try std.testing.expectEqual(@as(u32, 0), missing(0b11, 0b11));
++    try std.testing.expectEqual(@as(u32, 0b01), missing(0b10, 0b11));
++}
++
++test "the rank map and the park body parse" {
++    var nodes: [4]Node = undefined;
++    const map = try parseMap("0=spark-sgta, 1=spark-s0", &nodes);
++    try std.testing.expectEqual(@as(usize, 2), map.len);
++    try std.testing.expectEqual(@as(u5, 1), map[1].rank);
++    var names: [4][]const u8 = undefined;
++    const got = try jsonStrings("{\"nodes\":[\"spark-s0\"]}", &names);
++    try std.testing.expectEqualStrings("spark-s0", got[0]);
++    try std.testing.expectEqual(@as(u32, 0b10), try maskOf(got, map));
++}
+diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
+index 1a289e4c..aa004800 100644
+--- a/zig/src/server/routes.zig
++++ b/zig/src/server/routes.zig
+@@ -21,6 +21,7 @@ const tokens = @import("tokens.zig");
+ const decisions = @import("decisions.zig");
+ const systemone = @import("systemone.zig");
+ const status = @import("status_routes.zig");
++const rank_park = @import("rank_park.zig");
+ const witness = @import("witness.zig");
+ const memory = @import("memory_routes.zig");
+ const slide = @import("slide.zig");
+@@ -142,6 +143,7 @@ pub fn unknown(conn: *Conn, a: Allocator) void {
+ 
+ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
+     const route = auth.routePath(conn.path);
++    if (std.mem.eql(u8, route, "/admin/resident")) return rank_park.resident(srv, conn, a);
+     if (std.mem.eql(u8, route, "/v1/voices")) {
+         // the listing names the resident engine's voices: a switch between models owns it (#4816)
+         const model_switch = @import("model_switch.zig");
+@@ -215,6 +217,10 @@ fn discardBody(conn: *Conn, a: Allocator) void {
+ 
+ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     const route = auth.routePath(conn.path);
++    if (std.mem.eql(u8, route, "/admin/park")) return rank_park.postPark(srv, conn, a, false);
++    if (std.mem.eql(u8, route, "/admin/unpark")) return rank_park.postPark(srv, conn, a, true);
++    if (std.mem.eql(u8, route, "/admin/lock")) return rank_park.postLock(conn, a, true);
++    if (std.mem.eql(u8, route, "/admin/unlock")) return rank_park.postLock(conn, a, false);
+     if (cancel_ids.match(route)) |rid| { // an admin action: answered at once, outside admission
+         discardBody(conn, a);
+         return cancel_ids.post(srv, conn, a, rid);
+@@ -306,6 +312,14 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     conn.lease = if (entered.held.lease) |*lease| lease else null; // n choices count each against the caps
+     defer conn.lease = null;
+     if (entered.refusal) |refusal| return refuse(conn, a, is_anthropic, refusal);
++    var park_guard: rank_park.Guard = .{};
++    if (is_text and !is_input_tokens) {
++        park_guard = rank_park.prepare(srv) catch {
++            discardBody(conn, a);
++            return rank_park.retryChat(conn);
++        };
++    }
++    defer rank_park.finish(park_guard);
+     if (is_edit) return speech_edit.post(srv, conn, a, std.mem.eql(u8, route, speech_edit.align_route)) catch {};
+     if (std.mem.eql(u8, route, "/v1/audio/speech")) return speech.post(srv, conn, a) catch {};
+     if (is_voices) return voice_routes.post(srv, conn, a);

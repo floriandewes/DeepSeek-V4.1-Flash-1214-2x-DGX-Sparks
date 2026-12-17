@@ -116,6 +116,10 @@ if (( ! DRY )); then
   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
   fi
+  # Park any other resident idle peer recipe (glm:8888, inkling:8889, qwen:8891) before checking memory / loading weights.
+  # shellcheck source=scripts/park-peers.sh
+  source ./scripts/park-peers.sh
+  park_peers
   if (( MIN_AVAIL_GIB > 0 )); then
     await_memory || true
     here_gb=$HERE_GB
@@ -443,7 +447,9 @@ log "Rank 0 here: ${SERVE[*]}"
 [[ "${FOREGROUND:-0}" != 1 ]] || foreground
 
 # ---------------------------------------------------------------- 4. load
-if [[ "$RANK_PACK" == "1" ]]; then
+if [[ "$TF_PARK_BOOT" == "1" ]]; then
+  step 4 "Booting parked (TF_PARK_BOOT=1): weights stay on disk until the first request"
+elif [[ "$RANK_PACK" == "1" ]]; then
   step 4 "Loading: ~99 GiB rank-pack GPU slabs per Spark (parallel O_DIRECT, $RANK_PACK_THREADS threads), Engram tables, and KV pool"
 else
   step 4 "Loading: ~99 GiB of EXL3 mul1 weights per Spark, Engram tables, and KV pool"
@@ -469,7 +475,7 @@ log "Server answered after $((SECONDS - start))s"
 
 # ---------------------------------------------------------------- 5. smoke test
 step 5 "Smoke test: one chat completion through both ranks"
-if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
+if smoke=$(curl -s --max-time "$SMOKE_TIMEOUT" "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Content-Type: application/json' \
              -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 16, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 * 23? Reply with the number only.\"}]}" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"

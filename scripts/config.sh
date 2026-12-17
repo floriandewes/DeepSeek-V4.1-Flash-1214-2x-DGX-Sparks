@@ -88,7 +88,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-8888}"
+PORT="${PORT:-8890}"
 CONTEXT="${CONTEXT:-1048576}"
 POOL_TOKENS="${POOL_TOKENS:-1572864}"
 PARALLEL="${PARALLEL:-4}"
@@ -266,12 +266,26 @@ LOG_MAX_SIZE="${LOG_MAX_SIZE-100m}"
 LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
 HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 
-# ---------------------------------------------------------------- memory guards
+# ---------------------------------------------------------------- memory guards & rank park
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
-MEMGUARD_GIB="${MEMGUARD_GIB:-2.0}"
+MEMGUARD_GIB="${MEMGUARD_GIB:-1}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
+SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-600}"
+
+# Rank park (GLM-5.3-Flash compatible):
+# - TF_PARK_BOOT=0 (default): weights load at boot; POST /admin/park sheds them while keeping CUDA/RoCE/NCCL up.
+# - TF_PARK_BOOT=1: boot parked in seconds; first request (or POST /admin/unpark) loads .tfrank in ~20-30s.
+# - TF_PARK_TOKEN: bearer token for /admin/* routes (set in scripts/local.sh; empty disables /admin/* with 404).
+TF_PARK_BOOT="${TF_PARK_BOOT:-0}"
+TF_PARK_HOLDER="${TF_PARK_HOLDER:-deepseek}"
+TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
+TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
+TF_PARK_PEERS="${TF_PARK_PEERS:-}"
+TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
+TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+TF_PARK_WAIT_S="${TF_PARK_WAIT_S:-3600}"
 
 # Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
 dsv41_engine_env() {
@@ -486,6 +500,15 @@ dsv41_engine_env() {
   [[ -z "${DRAFT_BETA_TAIL:-${TF_DSV41_DRAFT_BETA_TAIL:-}}" ]] || _out+=("TF_DSV41_DRAFT_BETA_TAIL=${DRAFT_BETA_TAIL:-$TF_DSV41_DRAFT_BETA_TAIL}")
   [[ -z "${ROCE_CPU:-${TF_TP_ROCE_CPU:-}}" ]] || _out+=("TF_TP_ROCE_CPU=${ROCE_CPU:-$TF_TP_ROCE_CPU}")
   [[ -z "${ROCE_BLOCKS:-${TF_TP_ROCE_BLOCKS:-}}" ]] || _out+=("TF_TP_ROCE_BLOCKS=${ROCE_BLOCKS:-$TF_TP_ROCE_BLOCKS}")
+  _out+=(
+    "TF_PARK_BOOT=$TF_PARK_BOOT"
+    "TF_PARK_HOLDER=$TF_PARK_HOLDER"
+    "TF_PARK_RANK_NODES=$TF_PARK_RANK_NODES"
+    "TF_PARK_NODES=$TF_PARK_NODES"
+    "TF_PARK_PEERS=$TF_PARK_PEERS"
+    "TF_PARK_AUTO=$TF_PARK_AUTO"
+    "TF_PARK_TOKEN=$TF_PARK_TOKEN"
+  )
 }
 
 # Compatibility stubs for stop.sh (formerly scripts/port.sh)

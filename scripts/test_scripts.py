@@ -557,6 +557,14 @@ class RankPackEnv(ScriptTest):
         self.assertIn("TF_DSV41_PREPARED_WRITE=1", lines)
         self.assertFalse(any(l.startswith("TF_DSV41_RANK_PACK") for l in lines))
 
+    def test_rank_park_defaults_forwarded(self):
+        lines = self.env_lines({})
+        self.assertIn("TF_PARK_BOOT=0", lines)
+        self.assertIn("TF_PARK_HOLDER=deepseek", lines)
+        self.assertIn("TF_PARK_RANK_NODES=0=spark-sgta,1=spark-s0", lines)
+        self.assertIn("TF_PARK_NODES=spark-sgta,spark-s0", lines)
+        self.assertIn("TF_PARK_AUTO=1", lines)
+
 
 if __name__ == "__main__":
     unittest.main()
