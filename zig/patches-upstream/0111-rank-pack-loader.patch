@@ -229,15 +229,15 @@ index d1d7c534..628db20e 100644
          tr.step("engram host and sessions", cuda.usage(false));
          m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index a77d1371..688e0486 100644
+index cf820207..d7b7c7ab 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 124, 74, 45, 54 }, counts);
-+    try t.expectEqual([4]usize{ 125, 75, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 125, 76, 45, 55 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -2735,10 +2735,10 @@ index 00000000..82ef6cf0
 +    }
 +}
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 4ce27447..a7bdc36c 100644
+index 8ec73002..4950118a 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -142,6 +142,9 @@ pub const rules = [_]Rule{
+@@ -143,6 +143,9 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
      .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
      .{ .name = "TF_DSV41_ENGRAM_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's packed Engram tables" },

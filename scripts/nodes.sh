@@ -392,3 +392,32 @@ memguard_stop() {
     worker "$i" "[ -x $MEMGUARD_REMOTE_DIR/memguard.sh ] && $MEMGUARD_REMOTE_DIR/memguard.sh stop $MEMGUARD_REMOTE_DIR/memguard.pid; true" 2>/dev/null || true
   done
 }
+
+# Protocol-level health check from rank 0 to the vision sidecar (4-byte LE JSON frame + 8-byte LE payload len).
+vision_ready() {
+  python3 - "$1" <<'PY' >/dev/null 2>&1
+import json, socket, struct, sys
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("short read")
+        buf.extend(chunk)
+    return bytes(buf)
+
+host, port = sys.argv[1].rsplit(":", 1)
+with socket.create_connection((host, int(port)), timeout=2) as s:
+    s.settimeout(2)
+    req = b'{"ping":true}'
+    s.sendall(struct.pack("<I", len(req)) + req)
+    (hdr_len,) = struct.unpack("<I", recv_exact(s, 4))
+    if hdr_len > 65536:
+        raise ValueError("oversized pong header")
+    hdr = json.loads(recv_exact(s, hdr_len))
+    (payload_len,) = struct.unpack("<Q", recv_exact(s, 8))
+    if hdr.get("ok") is not True or payload_len != 0:
+        raise ValueError("unexpected pong")
+PY
+}

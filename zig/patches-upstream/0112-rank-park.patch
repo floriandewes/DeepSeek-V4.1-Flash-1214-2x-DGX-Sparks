@@ -181,7 +181,7 @@ index 7fbfb782..21f4f783 100644
          begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
          piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 628db20e..66f1b955 100644
+index 628db20e..d04463d8 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -132,6 +132,20 @@ pub const Model = struct {
@@ -588,7 +588,7 @@ index 628db20e..66f1b955 100644
      pub fn close(m: *Model) void {
          m.closeChecked() catch |err| {
              if (!quiet) std.log.err("DeepSeek close incomplete ({t}); model, driver and allocation owner retained", .{err});
-@@ -605,6 +823,10 @@ pub const Model = struct {
+@@ -605,6 +825,10 @@ pub const Model = struct {
              gpa.destroy(p);
          }
          m.runner.deinit();
@@ -599,7 +599,7 @@ index 628db20e..66f1b955 100644
          m.aot.deinit();
          m.pl.deinit();
          m.pack.deinit();
-@@ -661,6 +883,9 @@ test "Draft state: failed model drain retains its context and allocation owner"
+@@ -661,6 +885,9 @@ test "Draft state: failed model drain retains its context and allocation owner"
      m.retained_next = null;
      m.boot_complete = true;
      m.dev_arena = null;
@@ -609,7 +609,7 @@ index 628db20e..66f1b955 100644
      m.ctx = .{ .d = &m.driver, .handle = null, .device = 0 };
      mock.fail_sync = true;
      defer mock.fail_sync = false;
-@@ -669,3 +894,58 @@ test "Draft state: failed model drain retains its context and allocation owner"
+@@ -669,3 +896,58 @@ test "Draft state: failed model drain retains its context and allocation owner"
      try std.testing.expect(retained_models == m);
      try std.testing.expectEqual(@as(usize, 0), mock.freed);
  }
@@ -1040,7 +1040,7 @@ index 404d0670..85fa5b4a 100644
  }
 diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
 new file mode 100644
-index 00000000..b31c893e
+index 00000000..f58ceeaf
 --- /dev/null
 +++ b/zig/src/server/rank_park.zig
 @@ -0,0 +1,381 @@
@@ -1515,7 +1515,7 @@ index 00000000..212b81db
 +    try std.testing.expectEqual(@as(u32, 0b10), try maskOf(got, map));
 +}
 diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
-index 1a289e4c..aa004800 100644
+index 1a289e4c..73e05b41 100644
 --- a/zig/src/server/routes.zig
 +++ b/zig/src/server/routes.zig
 @@ -21,6 +21,7 @@ const tokens = @import("tokens.zig");

@@ -31,6 +31,9 @@ stop_guard() {
 nap() { sleep "$1" & wait $!; }
 
 run_guard() {
+  # EPOCHREALTIME uses the locale's decimal separator. Strip a literal dot
+  # below and parse the fractional GiB and second settings in the same locale.
+  export LC_ALL=C
   local c=$1 floor_kb hard_kb log=$3 pidfile=$4 hold_us a snap now since=0 low_min=0 hard_low=0 floor_gib=$2 hold=${5:-4} hard_gib=${6:-1}
   floor_kb=$(awk -v g="$floor_gib" 'BEGIN {printf "%d", g * 1048576}')
   hard_kb=$(awk -v g="$hard_gib" 'BEGIN {printf "%d", g * 1048576}')

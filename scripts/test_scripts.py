@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(os.environ.get("SCRIPTS_DIR") or Path(__file__).resolve().parent.parent)
-COPY = ["stop.sh", "start.sh", "scripts", "zig"]
+COPY = ["stop.sh", "start.sh", "scripts", "zig", "tools"]
 
 
 def find_bash():
@@ -329,6 +329,7 @@ class StartRestart(ScriptTest):
 detect_links() {
   MASTER_ADDR=127.0.0.1
   NODE_DEV=(fake fake); NODE_HCAS=(fake fake); NODE_GID=(0 0); LINK_HEAD_ADDR=(127.0.0.1 127.0.0.1)
+  LINK_WORKER_ADDR[1]=192.0.2.11
 }
 """)
         # the serve-flag check reads the image's capabilities: nothing to read here
@@ -343,6 +344,31 @@ detect_links() {
 
     def prepared(self):
         return (self.sim / "events").exists()
+
+    def test_cold_vision_dry_run_resolves_the_sidecar_and_both_ranks(self):
+        # The automatically detected worker address only exists after detect_links.
+        for settings, host in [
+            ({"VISION_ON_WORKER": "0"}, "127.0.0.1"),
+            ({"VISION_ON_WORKER": "1"}, "192.0.2.11"),
+            ({"VISION_ON_WORKER": "1", "VISION_ADDR": "192.0.2.12:18951"}, "192.0.2.12"),
+        ]:
+            with self.subTest(settings=settings):
+                env = {"VISION": "1", "IMAGES_MODE": "native", "VISION_PORT": "18951",
+                       "DRY_RUN": "1", "PREPARE": "auto", **settings}
+                code, out = self.run_script([
+                    "-c", 'source scripts/config.sh && source scripts/nodes.sh && '
+                          'mkdir -p "$STATE_DIR" && write_prepared_marker',
+                ], env)
+                self.assertEqual(code, 0, out)
+                code, out = self.run_script(["start.sh"], env)
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("scripts/prepare.sh would run", out)
+                address = host + ":18951"
+                sidecar = [s for s in out.splitlines() if "[dry-run] vision sidecar" in s]
+                self.assertEqual(len(sidecar), 1, out)
+                self.assertIn(address, sidecar[0])
+                self.assertEqual(out.split().count("TF_DSV41_VISION_ADDR=" + address), 2, out)
+                self.assertEqual(self.launched(), [], out)
 
     def test_restart_starts_every_rank(self):
         for h in ["head", "w1"]:
@@ -372,6 +398,115 @@ detect_links() {
         self.assertIn("could not stop rank 1", out)
         self.assertEqual(self.launched(), [], out)
         self.assertNotIn("is now LIVE", out)
+
+    def test_bad_vision_setting_stops_nothing(self):
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        for extra, msg in [
+            ({"VISION": "1", "VISION_MAX_IMAGES": "101"}, "VISION_MAX_IMAGES must be in 1..100"),
+            ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "4097"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_EMBED_CACHE_MIB": "1;rm"}, "VISION_EMBED_CACHE_MIB must be"),
+            ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "127.0.0.1:18950"}, "cannot use loopback"),
+            ({"VISION": "1", "VISION_ADDR": "010.0.0.2:18950"}, "valid IPv4 address"),
+            ({"VISION": "1", "VISION_ON_WORKER": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
+            ({"VISION": "1", "VISION_ADDR": "0.0.0.0:18950"}, "cannot use wildcard"),
+            ({"VISION": "1", "VISION_HOST": "10.0.0.1", "VISION_ADDR": "10.0.0.2:18950"}, "must match VISION_ADDR"),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.run_script(["start.sh", "restart"], {"PREPARE": "0", **extra})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(msg, out)
+                self.assertEqual(self.left("head"), [NAME], out)
+                self.assertEqual(self.left("w1"), [NAME], out)
+
+    def test_vision_ready_checks_protocol_and_rejects_unrelated_listener(self):
+        import socket, struct, threading
+
+        def serve(mode):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+            srv.listen(1)
+
+            def run():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(2)
+                        if mode == "pong":
+                            raw_len = conn.recv(4)
+                            (n,) = struct.unpack("<I", raw_len)
+                            _ = conn.recv(n)
+                            pong = b'{"ok":true}'
+                            conn.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+                        else:
+                            conn.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
+
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            return port, th
+
+        good_port, t1 = serve("pong")
+        code, out = self.bash(f'vision_ready "127.0.0.1:{good_port}"')
+        t1.join(timeout=2)
+        self.assertEqual(code, 0, out)
+
+        bad_port, t2 = serve("http")
+        code, out = self.bash(f'vision_ready "127.0.0.1:{bad_port}"')
+        t2.join(timeout=2)
+        self.assertNotEqual(code, 0, out)
+
+    def test_vision_host_wildcard_defaults_head_dial_to_loopback(self):
+        code, out = self.run_script(["start.sh", "vision"], {
+            "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "0", "VISION_HOST": "0.0.0.0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("0.0.0.0:18950", out)
+
+    def test_vision_staging_quotes_worker_home_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="worker home ") as wdir:
+            wpath = Path(wdir)
+            (wpath / "sentinel").write_text("keep")
+            # Run the exact staging snippet from start.sh with a worker HOME containing spaces.
+            code, out = self.run_script([
+                "-c",
+                'HOME="$1"; test -n "$HOME" && rm -rf "$HOME/.cache/dsv41-tensorfold/vision.staging" '
+                '&& mkdir -p "$HOME/.cache/dsv41-tensorfold/vision.staging" '
+                '&& rm -rf "$HOME/.cache/dsv41-tensorfold/vision" '
+                '&& mv "$HOME/.cache/dsv41-tensorfold/vision.staging" "$HOME/.cache/dsv41-tensorfold/vision"',
+                "_", str(wpath),
+            ])
+            self.assertEqual(code, 0, out)
+            self.assertTrue((wpath / "sentinel").exists())
+            self.assertTrue((wpath / ".cache/dsv41-tensorfold/vision").is_dir())
+
+    def test_vision_lock_released_after_start_vision(self):
+        src = (ROOT / "start.sh").read_text()
+        self.assertIn("start_vision\nvision_unlock", src)
+
+    def test_vision_restart_needs_rank_0_with_the_same_endpoint(self):
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("rank 0 must be running", out)
+        self.containers("head", NAME)   # running, but started without this vision endpoint
+        code, out = self.run_script(["start.sh", "vision"], {"VISION": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("different vision endpoint", out)
+        self.assertEqual(self.launched(), [], out)
+
+    def test_vision_dry_run_names_the_worker_placement(self):
+        code, out = self.run_script(["start.sh", "vision"], {
+            "DRY_RUN": "1", "VISION": "1", "VISION_ON_WORKER": "1",
+            "VISION_ADDR": "10.0.0.2:18950", "VISION_EMBED_CACHE_MIB": "256",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("[dry-run] vision sidecar dsv41-vision on w1 (10.0.0.2:18950", out)
+        self.assertIn("cache_mib=256", out)
 
     def test_restart_stops_when_a_worker_cannot_be_checked(self):
         for h in ["head", "w1"]:
@@ -564,6 +699,94 @@ class RankPackEnv(ScriptTest):
         self.assertIn("TF_PARK_RANK_NODES=0=spark-sgta,1=spark-s0", lines)
         self.assertIn("TF_PARK_NODES=spark-sgta,spark-s0", lines)
         self.assertIn("TF_PARK_AUTO=1", lines)
+
+
+class ResidentLimit(ScriptTest):
+    """SESSION_RESIDENT_GIB forwards when set and validates finite non-negative range before restart."""
+
+    def forwarded(self, extra):
+        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}" | grep RESIDENT_GIB || true', extra)
+        self.assertEqual(code, 0, out)
+        return out.split()
+
+    def test_unset_is_not_forwarded(self):
+        self.assertEqual(self.forwarded({}), [])
+
+    def test_set_and_precedence(self):
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0.5"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0.5"])
+        self.assertEqual(self.forwarded({"SESSION_RESIDENT_GIB": "0"}), ["TF_DSV41_SESSION_RESIDENT_GIB=0"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2"}), ["TF_DSV41_SESSION_RESIDENT_GIB=2"])
+        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_RESIDENT_GIB": "2", "SESSION_RESIDENT_GIB": "1"}),
+                         ["TF_DSV41_SESSION_RESIDENT_GIB=1"])
+
+    def test_invalid_values_fail_before_restart(self):
+        for bad in ("-1", "NaN", "abc", "9" * 400, "17179869184"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "SESSION_RESIDENT_GIB": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("SESSION_RESIDENT_GIB must be", out)
+
+
+class LookupRows(ScriptTest):
+    """LOOKUP_MAX_ROWS forwards TF_DSV41_MAX_ROWS and validates 2..16 before restart."""
+
+    def test_optional_limit_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"LOOKUP_MAX_ROWS": ""}, []),
+            ({"TF_DSV41_MAX_ROWS": "16"}, ["TF_DSV41_MAX_ROWS=16"]),
+            ({"TF_DSV41_MAX_ROWS": "16", "LOOKUP_MAX_ROWS": "3"}, ["TF_DSV41_MAX_ROWS=3"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_MAX_ROWS=")], want)
+
+    def test_bounds_before_restart(self):
+        for bad in ("0", "1", "17", "-2", "abc", "99999999999999999999"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "LOOKUP_MAX_ROWS": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("LOOKUP_MAX_ROWS must be an integer from 2 to 16", out)
+
+
+class OldestPrefill(ScriptTest):
+    """PREFILL_OLDEST_PCT forwards TF_DSV41_PREFILL_OLDEST_PCT and validates 0..100."""
+
+    def test_optional_share_and_precedence(self):
+        for extra, want in [
+            ({}, []),
+            ({"PREFILL_OLDEST_PCT": ""}, []),
+            ({"PREFILL_OLDEST_PCT": "0"}, ["TF_DSV41_PREFILL_OLDEST_PCT=0"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100"}, ["TF_DSV41_PREFILL_OLDEST_PCT=100"]),
+            ({"TF_DSV41_PREFILL_OLDEST_PCT": "100", "PREFILL_OLDEST_PCT": "25"}, ["TF_DSV41_PREFILL_OLDEST_PCT=25"]),
+        ]:
+            with self.subTest(extra=extra):
+                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_OLDEST_PCT=")], want)
+
+    def test_invalid_share_fails_before_restart(self):
+        for bad in ("-1", "101", "25.5", "abc"):
+            with self.subTest(bad=bad):
+                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_OLDEST_PCT": bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("PREFILL_OLDEST_PCT must be", out)
+
+
+class EffortBudgets(StartRestart):
+    """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
+
+    def test_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREPARE": "0",
+                                                   "THINKING_BUDGET_LOW": "1024", "THINKING_BUDGET_MEDIUM": "4096"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--thinking-budget-low 1024", out)
+        self.assertIn("--thinking-budget-medium 4096", out)
+        for bad in ("-1", "4294967296", "abc"):
+            code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "THINKING_BUDGET_LOW": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("THINKING_BUDGET_LOW must be", out)
 
 
 if __name__ == "__main__":

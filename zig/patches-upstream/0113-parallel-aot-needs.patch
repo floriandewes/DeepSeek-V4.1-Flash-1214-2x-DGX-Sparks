@@ -617,7 +617,7 @@ index f4360c4f..b6ffe240 100644
  
      pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
 diff --git a/zig/src/families/deepseek_v41/block_index.zig b/zig/src/families/deepseek_v41/block_index.zig
-index 217d3638..0d6059c2 100644
+index 85f4f384..a1385d75 100644
 --- a/zig/src/families/deepseek_v41/block_index.zig
 +++ b/zig/src/families/deepseek_v41/block_index.zig
 @@ -34,22 +34,24 @@ pub fn ticketLen(e: *const Emitter) i64 {
