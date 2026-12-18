@@ -292,15 +292,20 @@ SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-600}"
 # Rank park (GLM-5.3-Flash compatible):
 # - TF_PARK_BOOT=0 (default): weights load at boot; POST /admin/park sheds them while keeping CUDA/RoCE/NCCL up.
 # - TF_PARK_BOOT=1: boot parked in seconds; first request (or POST /admin/unpark) loads .tfrank in ~20-30s.
-# - TF_PARK_TOKEN: bearer token for /admin/* routes (set in scripts/local.sh; empty disables /admin/* with 404).
-TF_PARK_BOOT="${TF_PARK_BOOT:-0}"
-TF_PARK_HOLDER="${TF_PARK_HOLDER:-deepseek}"
-TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
-TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
-TF_PARK_PEERS="${TF_PARK_PEERS:-}"
-TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
-TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
-TF_PARK_WAIT_S="${TF_PARK_WAIT_S:-3600}"
+# - TF_PARK_TOKEN: bearer token for /admin/* routes. An explicit token (the environment, scripts/local.sh,
+#   or .env) is kept; otherwise a start mints a fresh random 24-byte hex token.
+export TF_PARK_BOOT="${TF_PARK_BOOT:-0}"
+export TF_PARK_HOLDER="${TF_PARK_HOLDER:-deepseek}"
+export TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
+export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
+export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
+export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
+export TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+if [[ -z "${TF_PARK_TOKEN//[[:space:]]/}" ]]; then
+  TF_PARK_TOKEN=$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')
+  export TF_PARK_TOKEN
+fi
+export TF_PARK_WAIT_S="${TF_PARK_WAIT_S:-3600}"
 
 # See serve_knobs.prefillRows. Validate before a restart can stop either rank.
 # Keep stop.sh usable even if a value in local.sh needs correcting.

@@ -19,6 +19,8 @@ case "${1:-}" in
   restart|vision) MODE=$1; shift ;;
   help|-h|--help) usage; exit 0 ;;
 esac
+show_park_token() { log "park token: $TF_PARK_TOKEN"; }
+trap show_park_token EXIT
 
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 [[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
@@ -590,7 +592,7 @@ else
 fi
 docker logs -f "$CONTAINER_NAME" 2>&1 | sed -u "s/^/  ${D}│${R} /" &
 LOGS_PID=$!
-trap 'kill $LOGS_PID 2>/dev/null || true' EXIT
+trap 'kill $LOGS_PID 2>/dev/null || true; show_park_token' EXIT
 fail() {
   kill $LOGS_PID 2>/dev/null || true
   printf '%s── rank 1 (%s): last log lines ──%s\n' "$D" "$(worker_host 1)" "$R"
