@@ -1040,10 +1040,10 @@ index 404d0670..85fa5b4a 100644
  }
 diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
 new file mode 100644
-index 00000000..f58ceeaf
+index 00000000..c8574f3d
 --- /dev/null
 +++ b/zig/src/server/rank_park.zig
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,392 @@
 +//! Token-protected rank park API (GLM-5.3-Flash compatible):
 +//! - GET  /admin/resident -> {"resident_mask":N,"generating":N,"lock":true|false}
 +//! - POST /admin/park     -> shed weights on named ranks, keeping process/CUDA/RoCE/NCCL up
@@ -1113,13 +1113,24 @@ index 00000000..f58ceeaf
 +    lockRelease(holderName());
 +}
 +
++pub fn writeMetrics(srv: *Server, w: *std.Io.Writer) !void {
++    const raw: u32 = srv.engine.residentRanks();
++    const parked: u32 = if ((raw & 3) == 0) 1 else 0;
++    const mask: u32 = if (parked == 1) 0 else raw;
++    try w.print("# HELP tensorfold:parked 1 when model weights are parked (shed from GPU), 0 when resident.\n# TYPE tensorfold:parked gauge\ntensorfold:parked {d}\n# HELP tensorfold:resident_mask Bitmask of resident TP ranks (0 when parked).\n# TYPE tensorfold:resident_mask gauge\ntensorfold:resident_mask {d}\n", .{ parked, mask });
++}
++
 +pub fn resident(srv: *Server, conn: *Conn, a: Allocator) void {
 +    _ = a;
 +    if (!gate(conn)) return;
 +    const gen = @max(srv.generating.load(.seq_cst), admitsNow());
++    const raw: u32 = srv.engine.residentRanks();
++    const parked = (raw & 3) == 0;
++    const mask: u32 = if (parked) 0 else raw;
 +    var buf: [512]u8 = undefined;
-+    const body = std.fmt.bufPrint(&buf, "{{\"resident_mask\":{d},\"generating\":{d},\"lock\":{s}}}", .{
-+        srv.engine.residentRanks(),
++    const body = std.fmt.bufPrint(&buf, "{{\"resident_mask\":{d},\"parked\":{s},\"generating\":{d},\"lock\":{s}}}", .{
++        mask,
++        if (parked) "true" else "false",
 +        gen,
 +        if (lockHeld()) "true" else "false",
 +    }) catch return;
@@ -1561,3 +1572,15 @@ index 1a289e4c..73e05b41 100644
      if (is_edit) return speech_edit.post(srv, conn, a, std.mem.eql(u8, route, speech_edit.align_route)) catch {};
      if (std.mem.eql(u8, route, "/v1/audio/speech")) return speech.post(srv, conn, a) catch {};
      if (is_voices) return voice_routes.post(srv, conn, a);
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index ca381505..464ce7a8 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -212,6 +212,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;
++    @import("rank_park.zig").writeMetrics(srv, &out.writer) catch return false;
+     return true;
+ }
+ 
