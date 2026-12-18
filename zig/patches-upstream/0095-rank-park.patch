@@ -403,7 +403,7 @@ index 628db20e..66f1b955 100644
          // sessions over several slots: the operations on the activated slot, the row windows' kept ids committed
          if (m.sessions) |x| if (m.rows) |b| {
              x.slot_set = m.slot_set;
-@@ -569,6 +611,182 @@ pub const Model = struct {
+@@ -569,6 +611,184 @@ pub const Model = struct {
          s.announceStop();
      }
  
@@ -510,6 +510,8 @@ index 628db20e..66f1b955 100644
 +        const bp = m.plan_keep orelse return error.ParkPlan;
 +        try m.bindWeightRoles(bp);
 +        try m.uploadForms(bp);
++        // Prefill's x3gm pointer tables (s.L*.gm.t{g,u,d}) copy s.L*.ex.tp_{g,u,d} once when ready == false.
++        if (m.f.prefill_state != null) pf.state(&m.f).ready = false;
 +        if (m.l2pf == null) m.l2pf = try l2pf_mod.install(m.gpa, &m.f, &m.weights);
 +        if (m.pass) |p| if (p.needs_weights) try p.loadMarkov();
 +        try m.driver.synchronize();
