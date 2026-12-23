@@ -102,7 +102,7 @@ ver, ab = q.get("version"), q.get("avg_bits")
 print(f"Verified EXL3 mul1 checkpoint (version={ver}, avg_bits={ab})")
 ' "$MODEL_DIR/config.json"
 
-if [[ "$RANK_PACK" == "1" ]]; then
+if [[ "$RANK_PACK" == "1" && "$PREPARED_ONLY" != "1" ]]; then
   rp_fp=$(model_fingerprint)
   rp_stamp="fp=${rp_fp} drafts=${DRAFTS} images=${IMAGES_MODE} wkv=${ENGRAM_WKV_SHARD}"
   have_rp0=0

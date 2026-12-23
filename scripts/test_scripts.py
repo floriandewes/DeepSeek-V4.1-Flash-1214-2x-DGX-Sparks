@@ -1627,7 +1627,9 @@ class PreparedOnlyKnobs(StartRestart):
         return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
     def test_default_keeps_prepared_write_and_omits_prepared_only(self):
-        m = self.env_map()
+        m_rp = self.env_map()
+        self.assertEqual(m_rp.get("TF_DSV41_RANK_PACK"), "/rankpack")
+        m = self.env_map({"RANK_PACK": "0"})
         self.assertEqual(m.get("TF_DSV41_PREPARED"), "/prepared")
         self.assertEqual(m.get("TF_DSV41_PREPARED_WRITE"), "1")
         self.assertNotIn("TF_DSV41_PREPARED_ONLY", m)

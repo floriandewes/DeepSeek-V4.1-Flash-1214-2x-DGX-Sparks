@@ -537,7 +537,7 @@ dsv41_engine_env() {
     "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
     "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
   )
-  if [[ "$RANK_PACK" == "1" ]]; then
+  if [[ "$RANK_PACK" == "1" && "$PREPARED_ONLY" != "1" ]]; then
     _out+=(
       "TF_DSV41_RANK_PACK=/rankpack"
       "TF_DSV41_RANK_PACK_THREADS=$RANK_PACK_THREADS"
