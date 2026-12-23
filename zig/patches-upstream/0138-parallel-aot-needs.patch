@@ -569,10 +569,10 @@ index 4f64d225..5d46ea55 100644
      const gpa = std.testing.allocator;
      const parsed = try std.json.parseFromSlice(struct { kernels: aot_needs.Sigs }, gpa, @embedFile("fixtures/aot-sigs.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
-index f4360c4f..b6ffe240 100644
+index 0a497206..48916f4c 100644
 --- a/zig/src/families/deepseek_v41/block.zig
 +++ b/zig/src/families/deepseek_v41/block.zig
-@@ -432,29 +432,28 @@ pub const Emitter = struct {
+@@ -437,29 +437,28 @@ pub const Emitter = struct {
          return e.fusedNorm(tag, ps, null);
      }
  

@@ -16,6 +16,8 @@ Protocol (TCP, 127.0.0.1 only): request  = u32 len, JSON {"images": [record, ...
 A record is what encoding.py's image blocks give: {"url": data-URL | http(s) URL} or {"data": b64}.
 "max_rows" (optional) lowers --max-rows for one request: the cap on the rows of all its images together.
 Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encoding stops at that image.
+With --adaptive-tokens (VISION_ADAPTIVE_TOKENS=1), each image's token cap is lowered to fit max_rows
+instead of rejecting when the checkpoint's default vision_max_n_token exceeds its per-image share.
 """
 
 import argparse
@@ -56,6 +58,12 @@ p.add_argument("--max-video-bytes", type=int, default=128 << 20)
 p.add_argument("--video-timeout-s", type=float, default=60)
 p.add_argument("--idle-unload-s", type=float, default=0)   # 0: keep the weights resident
 p.add_argument("--cache-mib", type=int, default=int(os.environ.get("VISION_EMBED_CACHE_MIB") or "0"))  # 0: disable CPU LRU
+p.add_argument(
+    "--adaptive-tokens",
+    action="store_true",
+    default=os.environ.get("VISION_ADAPTIVE_TOKENS", "0") == "1",
+    help="lower per-image vision_max_n_token to fit the request's max_rows cap",
+)
 a = p.parse_args()
 
 _repo_inf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inference")
@@ -101,10 +109,11 @@ assert args.vision_n_layers > 0
 _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
-_last = time.time()
-_cache = OrderedDict()  # sha256 digest -> (rows, hash_u64, grid, bf16_bytes)
+_last = time.monotonic()
+_cache = OrderedDict()  # sha256 digest (or (digest, cap) when adaptive) -> (rows, hash_u64, grid, bf16_bytes)
 _cache_bytes = 0
 _cache_max_bytes = max(0, a.cache_mib) << 20
+_MIN_IMAGE_TOKENS = 4  # 1x1 aligner grid: 1 * (1 + 1) + 2
 
 
 def _cache_clear():
@@ -114,6 +123,17 @@ def _cache_clear():
     _cache_bytes = 0
 
 
+def _mem_avail_mib():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 999999
+
+
 def _cache_put(key, entry):
     """Store an encoded image span in the bounded CPU LRU cache (caller holds `_lock`)."""
     global _cache_bytes
@@ -121,6 +141,9 @@ def _cache_put(key, entry):
         return
     size = len(entry[3])
     if size > _cache_max_bytes:
+        return
+    if _mem_avail_mib() < 4096:
+        _cache_clear()
         return
     old = _cache.pop(key, None)
     if old is not None:
@@ -136,39 +159,108 @@ def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
 
 
+def _drop_page_cache(path):
+    """Advise the kernel to drop read-once safetensors shard pages from unified-memory page cache."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fadvise(fd, 0, 0, dontneed)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _open_shard(safe_open_fn, shard_path):
+    """Open a safetensors shard with `backend="pread"` when supported to avoid file-backed mmap.
+
+    On GB10 64 KiB-page hosts running PyTorch 2.13 / CUDA 13.3 forward-compat, copying directly
+    from read-only file-backed mmap pages into CUDA (`dst.copy_(t)`) can stall seconds per
+    multi-MiB tensor (>90 s total, tripping VisionIo). `safetensors >= 0.8` `backend="pread"`
+    reads tensors into anonymous CPU memory with zero mmap VMAs; older safetensors without
+    `backend=` fall back to mmap + `.clone()`.
+    """
+    try:
+        return safe_open_fn(shard_path, framework="pt", device="cpu", backend="pread"), False
+    except TypeError as e:
+        if "backend" not in str(e):
+            raise
+        return safe_open_fn(shard_path, framework="pt", device="cpu"), True
+
+
 def load():
-    """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes)."""
+    """ViT, aligner and the three delimiter vectors, bf16 on the GPU (the reference's dtypes).
+
+    Streams tensors one-by-one into pre-allocated GPU parameters so CPU RAM never holds a second
+    full copy of the ~1 GiB vision weights alongside the GPU copy on unified-memory GB10 hosts,
+    and advises the kernel to drop read-once safetensors shard pages afterward.
+    """
     global _model
     if _model is not None:
         return _model
     from safetensors import safe_open
 
     t0 = time.time()
-    sd = {}
-    vw_candidates = [a.vision_weights, os.path.join(a.model, "vision.safetensors")]
+    vw_candidates = [getattr(a, "vision_weights", None), os.path.join(a.model, "vision.safetensors")]
     vw_path = next((p for p in vw_candidates if p and os.path.isfile(p)), None)
     if vw_path is not None:
-        with safe_open(vw_path, framework="pt", device="cpu") as h:
-            for k in h.keys():
-                if k.startswith(("vision.", "aligner.", "image_")):
-                    sd[k] = h.get_tensor(k)
+        shard_ctx, _ = _open_shard(safe_open, vw_path)
+        with shard_ctx as h:
+            want = [k for k in h.keys() if k.startswith(("vision.", "aligner.", "image_"))]
+        idx = {k: vw_path for k in want}
+        shard_paths = {vw_path: vw_path}
     else:
         idx = json.load(open(os.path.join(a.model, "model.safetensors.index.json")))["weight_map"]
         want = [k for k in idx if k.startswith(("vision.", "aligner.", "image_"))]
-        for f in sorted({idx[k] for k in want}):
-            with safe_open(os.path.join(a.model, f), framework="pt", device="cpu") as h:
-                for k in want:
-                    if idx[k] == f:
-                        sd[k] = h.get_tensor(k)
+        shard_paths = {f: os.path.join(a.model, f) for f in sorted({idx[k] for k in want})}
     torch.set_default_dtype(torch.bfloat16)
     torch.set_default_device("cuda")  # as generate.py: the RoPE tables (get_vision_cos_sin) are made on it
     vit, aligner = ViT(args), Aligner(args)
-    vit.load_state_dict({k[len("vision."):]: v for k, v in sd.items() if k.startswith("vision.")}, strict=True)
-    aligner.load_state_dict({k[len("aligner."):]: v for k, v in sd.items() if k.startswith("aligner.")}, strict=True)
+    targets = {f"vision.{k}": v for k, v in vit.state_dict().items()}
+    targets.update({f"aligner.{k}": v for k, v in aligner.state_dict().items()})
+    delim_keys = ("image_start", "image_newline", "image_end")
+    expected = set(targets) | set(delim_keys)
+    found = set(want)
+    missing = sorted(expected - found)
+    unexpected = sorted(found - expected)
+    if missing or unexpected:
+        raise RuntimeError(f"vision checkpoint keys mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+    delim = {}
+    loaded = 0
+    for f, shard_path in shard_paths.items():
+        shard_ctx, needs_clone = _open_shard(safe_open, shard_path)
+        with shard_ctx as h:
+            shard_keys = [k for k in want if idx[k] == f]
+            if hasattr(h, "offset_keys"):
+                wanted = set(shard_keys)
+                ordered = [k for k in h.offset_keys() if k in wanted]
+                if len(ordered) == len(shard_keys):
+                    shard_keys = ordered
+            for k in shard_keys:
+                with torch.device("cpu"):
+                    t = h.get_tensor(k)
+                    if needs_clone:
+                        t = t.clone()
+                if k in targets:
+                    dst = targets[k]
+                    if tuple(t.shape) != tuple(dst.shape):
+                        raise RuntimeError(f"vision tensor {k} shape mismatch: {tuple(t.shape)} vs {tuple(dst.shape)}")
+                    with torch.no_grad():
+                        dst.copy_(t, non_blocking=False)
+                else:
+                    delim[k] = t.to("cuda", torch.bfloat16)
+                del t
+                loaded += 1
+        _drop_page_cache(shard_path)
     vit.eval(), aligner.eval()
-    delim = {k: sd[k].to("cuda", torch.bfloat16) for k in ("image_start", "image_newline", "image_end")}
+    gc.collect()
+    torch.cuda.empty_cache()
     _model = (vit, aligner, delim)
-    log(f"loaded {len(sd)} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
+    log(f"loaded {loaded} tensors in {time.time() - t0:.1f} s; cuda allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB")
     return _model
 
 
@@ -290,12 +382,15 @@ def decode_videos(req):
 
 
 @torch.inference_mode()
-def measure(raw: bytes):
+def measure(raw: bytes, max_n_token=None):
     """One image read and cut into ViT patches, and the layout of its span (the reference's load_image
     and image_token_types): CPU work. `types.numel()` is the rows the image will take, known here,
     before the ViT has run on it."""
+    proc_args = args
+    if max_n_token is not None and max_n_token < args.vision_max_n_token:
+        proc_args = SimpleNamespace(**{**vars(args), "vision_max_n_token": max_n_token})
     with torch.device("cuda"):  # the same default device as `encode`, as before the two were split
-        patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = ip.load_image({"data": raw}, args)
+        patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = ip.load_image({"data": raw}, proc_args)
         types = ip.image_token_types(n_llm_h, n_llm_w)
     return patches, types, (n_vit_h, n_vit_w, n_llm_h, n_llm_w)
 
@@ -335,11 +430,33 @@ def row_limit(req):
     return limit
 
 
+def adaptive_token_cap(limit, count):
+    """Per-image token cap under --adaptive-tokens, ensuring at least a 1x1 aligner grid fits."""
+    cap = min(args.vision_max_n_token, limit // count)
+    if cap < _MIN_IMAGE_TOKENS:
+        raise TooManyRows(
+            "at most %d image tokens per request; %d images need at least %d (%d per image)"
+            % (limit, count, count * _MIN_IMAGE_TOKENS, _MIN_IMAGE_TOKENS)
+        )
+    return cap
+
+
+def _image_hash_u64(digest: bytes, grid) -> int:
+    """Content hash returned to the engine. Under --adaptive-tokens, bind it to the produced grid so
+    same-grid requests still share KV prefix cache while resized grids never collide."""
+    if not a.adaptive_tokens:
+        return int.from_bytes(digest[:8], "little")
+    return int.from_bytes(hashlib.sha256(digest + struct.pack("<4I", *grid)).digest()[:8], "little")
+
+
 def handle(req):
+    global _last
     recs = req.get("images") or []
     if not recs or len(recs) > a.max_images:
         raise ValueError("between 1 and %d images per request" % a.max_images)
     limit, total = row_limit(req), 0
+    adaptive_cap = adaptive_token_cap(limit, len(recs)) if a.adaptive_tokens else None
+    cap_tag = f", cap={adaptive_cap}" if adaptive_cap is not None and adaptive_cap < args.vision_max_n_token else ""
     out, blobs = [], []
     did_cuda = False
     with _lock:
@@ -348,22 +465,23 @@ def handle(req):
                 t0 = time.time()
                 raw = fetch(r)
                 h = hashlib.sha256(raw).digest()
-                cached = _cache.get(h) if _cache_max_bytes > 0 else None
+                cache_key = (h, adaptive_cap) if adaptive_cap is not None else h
+                cached = _cache.get(cache_key) if _cache_max_bytes > 0 else None
                 if cached is not None:
                     rows, hash_u64, g, blob = cached
                     total += rows
                     if total > limit:
                         raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                           % (limit, k, len(recs), total))
-                    _cache.move_to_end(h)
+                    _cache.move_to_end(cache_key)
                     ms = 1e3 * (time.time() - t0)
                     blobs.append(blob)
                     out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                                 "bytes": len(raw)})
-                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms (cached)")
+                    log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows{cap_tag}) in {ms:.0f} ms (cached)")
                     continue
                 did_cuda = True
-                patches, types, grid = measure(raw)
+                patches, types, grid = measure(raw, max_n_token=adaptive_cap) if adaptive_cap is not None else measure(raw)
                 total += types.numel()
                 if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
                     raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
@@ -375,17 +493,27 @@ def handle(req):
                 blob = span.view(torch.int16).cpu().numpy().tobytes()
                 rows = span.shape[0]
                 del patches, types, span
-                hash_u64 = int.from_bytes(h[:8], "little")
-                _cache_put(h, (rows, hash_u64, g, blob))
+                hash_u64 = _image_hash_u64(h, g)
+                _cache_put(cache_key, (rows, hash_u64, g, blob))
                 blobs.append(blob)
                 out.append({"rows": rows, "hash": hash_u64, "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})
-                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows{cap_tag}) in {ms:.0f} ms")
         finally:
             if did_cuda:
                 gc.collect()
                 torch.cuda.empty_cache()
-    return out, b"".join(blobs)
+            _last = time.monotonic()
+    return out, blobs
+
+
+def send_reply(sock, hdr, blobs=()):
+    j = json.dumps(hdr).encode()
+    payload_len = sum(len(b) for b in blobs)
+    sock.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", payload_len))
+    for blob in blobs:
+        if blob:
+            sock.sendall(blob)
 
 
 def recv_exact(s, n):
@@ -398,60 +526,71 @@ def recv_exact(s, n):
     return bytes(b)
 
 
+def handle_frame(s):
+    try:
+        (n,) = struct.unpack("<I", recv_exact(s, 4))
+    except ConnectionError:
+        return False
+    if n > (256 << 20):
+        return False
+    blobs = ()
+    try:
+        req = json.loads(recv_exact(s, n))
+        if req == {"ping": True}:
+            # Never take the encoder or decoder locks or extend the idle unload timer.
+            pong = b'{"ok":true}'
+            s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
+            return True
+        if "videos" in req:
+            try:
+                hdr = {"ok": True, "videos": decode_videos(req)}
+            except MediaError:
+                raise
+            except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
+                log("video error:", repr(e))
+                raise MediaError("the video could not be processed") from e
+        else:
+            imgs, blobs = handle(req)
+            hdr = {"ok": True, "images": imgs}
+    except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
+        log("error:", repr(e))
+        hdr, blobs = {"ok": False, "error": str(e)[:500]}, ()
+        if isinstance(e, TooManyRows):
+            hdr["code"] = "too_many_rows"
+    send_reply(s, hdr, blobs)
+    return True
+
+
 class H(socketserver.BaseRequestHandler):
     def handle(self):
-        global _last
         s = self.request
-        while True:
-            try:
-                (n,) = struct.unpack("<I", recv_exact(s, 4))
-            except ConnectionError:
-                return
-            if n > (256 << 20):
-                return
-            try:
-                req = json.loads(recv_exact(s, n))
-                if req == {"ping": True}:
-                    # Never take the encoder or decoder locks or extend the idle unload timer.
-                    pong = b'{"ok":true}'
-                    s.sendall(struct.pack("<I", len(pong)) + pong + struct.pack("<Q", 0))
-                    continue
-                if "videos" in req:
-                    try:
-                        hdr, data = {"ok": True, "videos": decode_videos(req)}, b""
-                    except MediaError:
-                        raise
-                    except Exception as e:  # noqa: BLE001  (not one of our refusals: its text stays in the log)
-                        log("video error:", repr(e))
-                        raise MediaError("the video could not be processed") from e
-                else:
-                    imgs, data = handle(req)
-                    hdr = {"ok": True, "images": imgs}
-            except Exception as e:  # noqa: BLE001  (the error goes back to the client as a 400)
-                log("error:", repr(e))
-                hdr, data = {"ok": False, "error": str(e)[:500]}, b""
-                if isinstance(e, TooManyRows):
-                    hdr["code"] = "too_many_rows"
-            _last = time.time()
-            j = json.dumps(hdr).encode()
-            s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
+        while handle_frame(s):
+            pass
 
 
 class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64  # concurrent burst/startup connections queue here instead of ECONNREFUSED
+
+
+def maybe_unload_idle():
+    global _model
+    with _lock:
+        if _model is not None and time.monotonic() - _last > a.idle_unload_s:
+            _model = None
+            _cache_clear()
+            gc.collect()
+            torch.cuda.empty_cache()
+            log("idle: weights unloaded")
+            return True
+    return False
 
 
 def unloader():
-    global _model
     while a.idle_unload_s > 0:
         time.sleep(30)
-        with _lock:
-            if _model is not None and time.time() - _last > a.idle_unload_s:
-                _model = None
-                _cache_clear()
-                torch.cuda.empty_cache()
-                log("idle: weights unloaded")
+        maybe_unload_idle()
 
 
 def warmup():
@@ -468,16 +607,19 @@ def main():
     global _last
     if os.environ.get("VISION_PRELOAD", "0") == "1":
         load()
+        with _lock:
+            _last = time.monotonic()
         if os.environ.get("VISION_WARMUP", "0") == "1":
             from concurrent.futures import ThreadPoolExecutor
 
             # Like a request, run on a short-lived thread. Propagate failures before binding.
-            t0 = time.time()
+            t0 = time.monotonic()
             with ThreadPoolExecutor(max_workers=1) as pool:
                 rows = pool.submit(warmup).result()
             gc.collect()
             torch.cuda.empty_cache()
-            _last = time.time()
+            with _lock:
+                _last = time.monotonic()
             log(f"vision warmup complete: {rows} rows in {_last - t0:.2f} s")
     threading.Thread(target=unloader, daemon=True).start()
     srv = S((a.host, a.port), H)

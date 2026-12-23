@@ -26,7 +26,8 @@ done
 
 # ---------------------------------------------------------------- 1. preflight
 check_prefill_rows
-mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$RANK_PACK_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+check_prepared_knobs
+mkdir -p "$STATE_DIR" "$CACHE_ROOT" "$HF_CACHE/hub" "$RANK_PACK_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR" "$RUNTIME_CACHE_DIR/file-digests"
 exec 9>"$STATE_DIR/prepare.lock"
 flock -n 9 || die "another prepare.sh is already running; wait for it or stop it"
 
@@ -81,9 +82,15 @@ log "Image $IMAGE identical on both Sparks"
   Download the EXL3 checkpoint first, e.g.:
     hf download \"$MODEL_REPO\" --local-dir \"$MODEL_DIR\"
   Or set MODEL_DIR in scripts/local.sh to your existing checkpoint path."
-for f in config.json tokenizer.json model.safetensors.index.json; do
-  [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
-done
+if [[ "$PREPARED_ONLY" == 1 ]]; then
+  for f in config.json tokenizer.json; do
+    [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f (needed by the HTTP frontend even with PREPARED_ONLY=1)"
+  done
+else
+  for f in config.json tokenizer.json model.safetensors.index.json; do
+    [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
+  done
+fi
 python3 -c '
 import json, sys
 c = json.load(open(sys.argv[1]))
@@ -154,7 +161,7 @@ if [[ "$RANK_PACK" == "1" ]]; then
   else
     log "Rank-pack weights already present on both Sparks ($RANK_PACK_DIR/rank0of2.tfrank & worker rank1of2.tfrank)"
   fi
-  if [[ "${VISION_ON_WORKER:-0}" == "1" && -s "$RANK_PACK_DIR/vision.safetensors" ]]; then
+  if [[ "${VISION_ON_WORKER:-0}" != "0" && -s "$RANK_PACK_DIR/vision.safetensors" ]]; then
     W_RP_RESOLVED=$(worker 1 "mkdir -p $WORKER_RANK_PACK_DIR && eval echo $WORKER_RANK_PACK_DIR")
     log "Syncing vision.safetensors to $(worker_host 1):$W_RP_RESOLVED"
     rsync -a --info=progress2 "$RANK_PACK_DIR/vision.safetensors" "$(worker_host 1):$W_RP_RESOLVED/"
@@ -162,6 +169,9 @@ if [[ "$RANK_PACK" == "1" ]]; then
   log "Syncing lightweight model metadata (excluding raw *.safetensors) to $(worker_host 1):$WORKER_MODEL_DIR"
   worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
   rsync -a --exclude='*.safetensors' --exclude='*.tfrank' "$MODEL_DIR/" "$(worker_host 1):$WORKER_MODEL_DIR/"
+elif [[ "$PREPARED_ONLY" == 1 ]]; then
+  log "PREPARED_ONLY=1: skipping raw checkpoint sync to $(worker_host 1):$WORKER_MODEL_DIR"
+  worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
 else
   log "Syncing $MODEL_DIR to $(worker_host 1):$WORKER_MODEL_DIR"
   worker 1 "mkdir -p '$WORKER_MODEL_DIR'"
@@ -224,7 +234,7 @@ fi
 
 # ---------------------------------------------------------------- 5. runtime assets (token map, rope.bin, Triton AOT)
 ./scripts/generate_assets.sh
-W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_RANK_PACK_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && eval echo $WORKER_ASSETS_DIR")
+W_ASSETS_RESOLVED=$(worker 1 "mkdir -p $WORKER_ASSETS_DIR $WORKER_RANK_PACK_DIR $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR $WORKER_RUNTIME_CACHE_DIR/file-digests && eval echo $WORKER_ASSETS_DIR")
 log "Syncing runtime assets to $(worker_host 1):$W_ASSETS_RESOLVED"
 rsync -a --delete "$ASSETS_DIR/" "$(worker_host 1):$W_ASSETS_RESOLVED/"
 

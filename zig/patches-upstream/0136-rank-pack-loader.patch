@@ -1,17 +1,19 @@
 diff --git a/zig/build/dsv41_shared.zig b/zig/build/dsv41_shared.zig
-index f599252e..40c19afd 100644
+index b906ca3b..015de0c7 100644
 --- a/zig/build/dsv41_shared.zig
 +++ b/zig/build/dsv41_shared.zig
-@@ -55,4 +55,17 @@ pub fn steps(b: *std.Build) void {
-         .imports = &.{.{ .name = "dsv41", .module = pack_host }},
-     }) });
-     b.step("dsv41-engram-pack", "Build and install tf-dsv41-engram-pack (release Engram tables to packed row shards)").dependOn(&b.addInstallArtifact(pack_tool, .{}).step);
+@@ -51,6 +51,21 @@ pub fn steps(b: *std.Build, prepared_optimize: std.builtin.OptimizeMode) void {
+     const tool = b.addExecutable(.{ .name = "tf-dsv41-token-map", .root_module = builder });
+     b.step("compile-dsv41-token-map", "Compile actual token-map CLI without running or Metal").dependOn(&tool.step);
+     b.step("dsv41-engram-pack", "Build and install tf-dsv41-engram-pack (release Engram tables to packed row shards)").dependOn(&b.addInstallArtifact(packTool(b, b.graph.host), .{}).step);
++    const weight_pack_host = moduleAt(b, b.graph.host, .ReleaseFast, "neutral.zig");
++    @import("dsv41_draft.zig").addImportsAt(b, weight_pack_host, b.graph.host, .ReleaseFast);
 +    const weight_pack_tool = b.addExecutable(.{ .name = "tf-dsv41-weight-pack", .root_module = b.createModule(.{
 +        .root_source_file = b.path("zig/tools/dsv41_weight_pack.zig"),
 +        .target = b.graph.host,
 +        .optimize = .ReleaseFast,
 +        .link_libc = true,
-+        .imports = &.{.{ .name = "dsv41", .module = pack_host }},
++        .imports = &.{.{ .name = "dsv41", .module = weight_pack_host }},
 +    }) });
 +    b.step("dsv41-weight-pack", "Build and install tf-dsv41-weight-pack (EXL3 safetensors to per-rank .tfrank GPU slabs)").dependOn(&b.addInstallArtifact(weight_pack_tool, .{}).step);
 +    const rank_pack_tests = b.addRunArtifact(b.addTest(.{ .root_module = module(b, b.graph.host, "rank_pack.zig") }));
@@ -19,9 +21,11 @@ index f599252e..40c19afd 100644
 +    const rp_step = b.step("test-dsv41-rank-pack-host", "DeepSeek .tfrank slab layout, converter byte-parity, and O_DIRECT reader tests");
 +    rp_step.dependOn(&rank_pack_tests.step);
 +    rp_step.dependOn(&weight_pack_tests.step);
- }
+     const inplace_arm = b.step("compile-dsv41-engram-inplace-aarch64", "Compile Linux ARM64 in-place tests, forward and pack tool; never execute");
+     inplace_arm.dependOn(&arm.step);
+     const arm_pack = packTool(b, arm_target);
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index d1d7c534..628db20e 100644
+index 67c0399d..7d15d00e 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -11,6 +11,8 @@ const plan = @import("plan.zig");
@@ -33,28 +37,31 @@ index d1d7c534..628db20e 100644
  const buffers = @import("buffers.zig");
  const forms = @import("forms.zig");
  const forms_inplace = @import("forms_inplace.zig");
-@@ -250,13 +252,10 @@ pub const Model = struct {
+@@ -246,16 +248,13 @@ pub const Model = struct {
          try @import("cuda_format.zig").admit(&m.kernels, &m.ctx, io, &m.cfg, m.tcfg.rank, world);
          try @import("block_admission.zig").serving(&m.cfg, world);
          if (o.own_prefill) try @import("block_admission.zig").nativePrefill(&m.cfg, world);
--        m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
+-        m.pack = if (prepared_boot) |*b| b.takePack() else if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
          const backbone = try cuda_stage.backboneLayers(a, &m.cfg, o);
          var ds: [8]u32 = undefined;
          const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
          const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
+-        if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
 -        m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
 -        try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
++        const rp_env = if (cuda_stage.isStaged(o) or o.bound != null or prepared_boot != null) null else try @import("sys").environment.path("TF_DSV41_RANK_PACK", @import("sys").environment.Process.get(.{}, "TF_DSV41_RANK_PACK"));
          const engram_wkv_shard = world > 1 and try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WKV_SHARD", true);
+-        const engram_wkv_fp8 = m.kernels.ops.engram_fp8 != null and try @import("serve_knobs.zig").engramWkvFp8(&@import("serve_knobs.zig").env);
++        const engram_wkv_fp8 = rp_env == null and m.kernels.ops.engram_fp8 != null and try @import("serve_knobs.zig").engramWkvFp8(&@import("serve_knobs.zig").env);
          m.weights = .{
              .gpa = gpa,
-@@ -265,67 +264,115 @@ pub const Model = struct {
-             .engram_shard_world = if (engram_wkv_shard) world else 1,
+             .digest = false,
+@@ -266,66 +265,113 @@ pub const Model = struct {
          }; // no weights check reads the digests here (load.zig)
          if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+         if (engram_wkv_fp8 and m.tcfg.rank == 0) std.log.info("engram wkv: quantized to FP8 E4M3 + per-row FP32 scale on upload (TF_DSV41_ENGRAM_WKV_FP8=1)", .{});
 -        // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
--        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
-+        var cache: ?prepared.Cache = null;
-         defer if (cache) |*c| c.deinit();
+-        if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
 -        var t_build: i96 = 0;
 -        var t_upload: i96 = 0;
 -        const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -76,7 +83,6 @@ index d1d7c534..628db20e 100644
 -                _ = try reading.check();
 -                if (cache) |*c| c.put(&b, tag) catch |e| if (!quiet) std.log.warn("dsv41 prepared: {s} not written ({t})", .{ tag, e });
 +        var rank_pack_digest: ?[32]u8 = null;
-+        const rp_env = if (cuda_stage.isStaged(o) or o.bound != null) null else try @import("sys").environment.path("TF_DSV41_RANK_PACK", @import("sys").environment.Process.get(.{}, "TF_DSV41_RANK_PACK"));
 +        if (rp_env) |raw_rp| {
 +            const rp_path = try rank_pack.resolvePath(gpa, io, raw_rp, m.tcfg.rank, world);
 +            defer gpa.free(rp_path);
@@ -123,11 +129,12 @@ index d1d7c534..628db20e 100644
 +                st.verified,
 +            });
 +        } else {
-+            m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
++            m.pack = if (prepared_boot) |*b| b.takePack() else if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
++            if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
 +            m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
 +            try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
 +            // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
-+            cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
++            if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
 +            var t_build: i96 = 0;
 +            var t_upload: i96 = 0;
 +            const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -201,7 +208,7 @@ index d1d7c534..628db20e 100644
 -            try m.weights.upload(&m.driver, &b);
 -            t_build += t1 - t0;
 -            t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
-+            @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
++            if (prepared_boot == null) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
 +            const ms = struct {
 +                fn of(ns: i96) f64 {
 +                    return @as(f64, @floatFromInt(ns)) / 1e6;
@@ -209,7 +216,7 @@ index d1d7c534..628db20e 100644
 +            }.of;
 +            if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
          }
--        @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
+-        if (prepared_boot == null) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
 -        const ms = struct {
 -            fn of(ns: i96) f64 {
 -                return @as(f64, @floatFromInt(ns)) / 1e6;
@@ -219,7 +226,7 @@ index d1d7c534..628db20e 100644
          tr.step("weights", cuda.usage(false));
          m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
          try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
-@@ -433,7 +480,7 @@ pub const Model = struct {
+@@ -433,7 +479,7 @@ pub const Model = struct {
              // the drafter's blocks (the snapshot carries their rows: the RAM tier's measure)
              var dsb: [8]u32 = undefined;
              const ds_blocks: u32 = if (o.drafts) @intCast(dspark_emit.blocks(&m.cfg, &dsb).len) else 0;
@@ -229,15 +236,15 @@ index d1d7c534..628db20e 100644
          tr.step("engram host and sessions", cuda.usage(false));
          m.gt = .{ .f = &m.f, .prefill_rows = o.prefill_rows, .max_rows = nb, .own_prefill = o.own_prefill, .sessions = m.sessions };
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index cf820207..d7b7c7ab 100644
+index 4182666e..4ab4aa2a 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
-+    try t.expectEqual([4]usize{ 125, 76, 45, 55 }, counts);
+-    try t.expectEqual([4]usize{ 132, 75, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 133, 76, 45, 56 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
@@ -1475,10 +1482,10 @@ index 00000000..db673b56
 +}
 diff --git a/zig/src/families/deepseek_v41/weight_pack.zig b/zig/src/families/deepseek_v41/weight_pack.zig
 new file mode 100644
-index 00000000..82ef6cf0
+index 00000000..fc7a205d
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/weight_pack.zig
-@@ -0,0 +1,1255 @@
+@@ -0,0 +1,1261 @@
 +//! Single-pass shard-streaming converter: HuggingFace EXL3 safetensors -> per-rank .tfrank files
 +//! (+ optional vision.safetensors). Streams each shard sequentially once, verifies every .mul1
 +//! marker in RAM, computes the exact checkpoint digest, and writes 4 KiB-aligned GPU slabs.
@@ -2190,6 +2197,7 @@ index 00000000..82ef6cf0
 +
 +    // Single sequential pass over every source safetensors shard!
 +    var digest = std.crypto.hash.sha2.Sha256.init(.{});
++    digest.update("TensorFold dsv41 pack v3");
 +    var shard_buf: []u8 = &.{};
 +    defer if (shard_buf.len > 0) std.heap.page_allocator.free(shard_buf);
 +    var scratch: []u8 = &.{};
@@ -2220,11 +2228,16 @@ index 00000000..82ef6cf0
 +        core.checkpoint.cache.drop(fhandle);
 +        total_source_bytes += flen;
 +
-+        // Update exact prepared.packDigest-compatible SHA-256.
-+        digest.update(std.mem.asBytes(&@as(u64, fname.len)));
++        // Update exact prepared.packDigest v3-compatible SHA-256 (per-shard SHA-256).
++        var file_sha: [32]u8 = undefined;
++        std.crypto.hash.sha2.Sha256.hash(data, &file_sha, .{});
++        var size_buf: [8]u8 = undefined;
++        std.mem.writeInt(u64, &size_buf, @intCast(fname.len), .little);
++        digest.update(&size_buf);
 +        digest.update(fname);
-+        digest.update(std.mem.asBytes(&stat.size));
-+        digest.update(data);
++        std.mem.writeInt(u64, &size_buf, stat.size, .little);
++        digest.update(&size_buf);
++        digest.update(&file_sha);
 +
 +        // Verify all .mul1 markers in this shard directly in RAM.
 +        for (shard_markers[si].items) |mc| {
@@ -2735,10 +2748,10 @@ index 00000000..82ef6cf0
 +    }
 +}
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index 8ec73002..4950118a 100644
+index cc6cb642..8952c116 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -143,6 +143,9 @@ pub const rules = [_]Rule{
+@@ -151,6 +151,9 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
      .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
      .{ .name = "TF_DSV41_ENGRAM_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's packed Engram tables" },

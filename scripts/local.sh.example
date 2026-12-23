@@ -7,6 +7,9 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Local EXL3 (mul1) checkpoint path on this Spark (converted once into per-rank .tfrank GPU slabs when RANK_PACK=1).
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+# Opt-in prepared-only boot (after an initial PREPARED_ONLY=0 boot builds prepared images + manifest.json):
+# PREPARED_ONLY=0                # 1 boots from verified /prepared images without raw checkpoint shards
+# PREPARED_KEY=                  # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
 
 # Fast startup via pre-sharded per-rank .tfrank slabs + parallel O_DIRECT loader (default: 1; set 0 for raw safetensors).
 # Defaults to ${MODEL_DIR}.tfrank beside MODEL_DIR (and ${WORKER_MODEL_DIR}.tfrank on the worker).
@@ -17,13 +20,35 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # WORKER_RANK_PACK_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw.tfrank
 
 # Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
+# Note: lowering CONTEXT alone does NOT shrink POOL_TOKENS; lower POOL_TOKENS as well to reclaim KV RAM.
 # CONTEXT=1048576
 # POOL_TOKENS=1572864
+# MAX_TOKENS=262144              # default output cap when omitted by client (clamped to remaining context room)
+# Optional default sampling & auto tool-grammar settings (unset / 0 keep engine defaults; lower TEMPERATURE e.g. 0.6 with TOP_P=0.95 / TOP_K=20 can reduce long-context DSML delimiter slips):
+# TOOL_GRAMMAR=0                 # 1 passes TENSORFOLD_TOOL_GRAMMAR=1 to enforce grammar on tool_choice="auto" requests
+# TEMPERATURE=                   # optional default --temperature (e.g. 0.6; unset = engine default 1.0)
+# TOP_P=                         # optional default --top-p in (0, 1] (e.g. 0.95; unset = engine default 1.0)
+# TOP_K=                         # optional default --top-k >= 0 (e.g. 20; 0 disables)
+# MIN_P=                         # optional default --min-p in [0, 1] (e.g. 0.05)
+# ROCE_EXT_VERBS=1               # 0111 RoCE thread-domain extended verbs (0 restores legacy locked verbs)
+# ROCE_INLINE=924                # 0111 negotiated RC inline write limit in bytes
+# L2PF_SKIP_IX=1                 # 0112 omit unused ix_wq_b from site .x L2PF when short-context indexer skip is active
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
+# PF_WS_FLOOR_GIB=3.0            # optional 4K/TBO workspace floor (default: max(3.0, FLOOR_HARD_GIB))
+# GRAPH_FLOOR_GIB=3.5            # CUDA graph capture floor (default: max(3.5, FLOOR_HARD_GIB+0.0625, PF_WS_FLOOR_GIB+0.125))
+# GRAPHS_MAX=24                  # max row/decode graph keys per cache (24 keys = up to 48 split graphs; 0 disables)
+# PROGRAMS_MAX=64                # max host programs per cache (0 keeps every program)
+# DRAFT_GRAPHS_MAX=              # optional cap on DSpark draft graphs (unset: engine default 64; 0 disables)
 # POST_BOOT_GIB=1.5              # startup check also reserves memory that grows once after startup (unset: 0)
 # MEMGUARD_GIB=2.0
+# Engine memory reclaim defaults (all 1/pack by default; set 0 to opt out):
+# ENGINE_NCCL_TRIM=1             # cap NCCL to 4 ch x 2 MiB (Simple proto under RoCE), saving ~1.13 GiB shmem/Spark
+# ENGINE_MALLOC_TUNING=1         # glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds on engine ranks (~1.4 GiB heap reclaimed)
+# ARENA=pack                     # pack ~3,090 permanent boot GPU buffers into 1 contiguous mapping
+# EX_STACKS=1                    # read routed+shared expert suh/svh stacks in place (~0.55 GiB GPU RAM saved/Spark)
+# STREAM_LAZY=1                  # allocate 256 MiB 1M-ctx stream top-k scratch only during streaming prefills
 
 # Optional prompt segment size in rows. Leave unset for the engine default.
 # Use multiples of 16 from 32 to 2048 (4096 only with PF_4K=1).
@@ -34,16 +59,22 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_DISK=1                 # 0: RAM-only sessions (leaves TF_DSV41_SESSION_DISK unset and skips /sessions mount; default 1 writes unencrypted token IDs under /sessions that persist across ./stop.sh)
 # SESSION_RESIDENT_GIB=          # optional cap in GiB on idle KV sessions (unset: unlimited, 0: none idle)
 # SESSION_MARKS=1    # 0090 opt-in (default 0): optional extra system-prefix and long-prompt rewind snapshots
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
-# Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
+# Set VISION_ON_WORKER=auto to place the sidecar on the worker over CX7 whenever the worker has >= VISION_AUTO_MARGIN_GIB
+# more available RAM than the head (e.g. desktop session or gateway on the head), or 1 to always run it on the worker.
+# When resolved to worker, VISION_IDLE_UNLOAD_S automatically defaults to 60 (and skips startup preload) unless set explicitly.
 # VISION=1
-# VISION_ON_WORKER=0
+# VISION_ON_WORKER=0             # 0 (head) | 1 (worker) | auto (pick worker if >= VISION_AUTO_MARGIN_GIB freer)
+# VISION_AUTO_MARGIN_GIB=1.0     # GiB advantage on worker required for VISION_ON_WORKER=auto to offload from head
 # VISION_WARMUP=0                # 1 encodes one synthetic 640x480 image before listening so boot memory check sees first-use RSS
-# VISION_MALLOC_TUNING=0         # 1 passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
+# VISION_MALLOC_TUNING=1         # 1 (default) passes glibc MALLOC_ARENA_MAX=2 / 128 KiB thresholds to the vision sidecar only
 # VISION_EMBED_CACHE_MIB=0       # opt-in bounded CPU LRU embedding cache in vision_encoder.py (MiB, 0..4096; 0 disables)
+# VISION_ADAPTIVE_TOKENS=0       # 1: resize images to fit per-request max_rows instead of rejecting with too_many_rows
+# VISION_IDLE_UNLOAD_S=0         # idle timeout in seconds to unload vision weights (defaults to 60 when VISION_ON_WORKER=1, 0 on head; nonzero also skips startup preload)
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 

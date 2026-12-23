@@ -79,20 +79,19 @@ dsv41_engine_env AOT_ENV
 ENV_FLAGS=()
 for kv in "${AOT_ENV[@]}"; do ENV_FLAGS+=(-e "$kv"); done
 
-log "Enumerating Triton AOT needs for ranks 0 and 1 in parallel (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
-AOT_PIDS=()
+# Both ranks at once: each enumeration is about one CPU core for several minutes and under 100 MB of memory.
+NEEDS_PIDS=()
+trap 'kill "${NEEDS_PIDS[@]}" 2>/dev/null || true' EXIT
 for r in 0 1; do
-  docker run --rm --network none --user "$(id -u):$(id -g)" \
+  log "Enumerating Triton AOT needs for rank $r (CONTEXT=$CONTEXT, POOL_TOKENS=$POOL_TOKENS, SLOTS=$PARALLEL, DRAFTS=$DRAFTS)"
+  docker run --rm --init --network none --user "$(id -u):$(id -g)" \
     "${ENV_FLAGS[@]}" -e "TF_TP_RANK=$r" \
     -v "$ASSETS_DIR:/assets" \
     "$IMAGE" tf-dsv41-assets aot-needs /assets/sigs.json "/assets/needs-r${r}.json" &
-  AOT_PIDS+=($!)
+  NEEDS_PIDS+=($!)
 done
-AOT_RC=0
-for pid in "${AOT_PIDS[@]}"; do
-  wait "$pid" || AOT_RC=$?
-done
-(( AOT_RC == 0 )) || die "Triton AOT needs enumeration failed (exit $AOT_RC)"
+for r in 0 1; do wait "${NEEDS_PIDS[$r]}" || die "Enumerating the AOT needs of rank $r failed"; done
+NEEDS_PIDS=()
 
 for r in 0 1; do
   log "Compiling missing sm_121 Triton AOT cubins for rank $r"

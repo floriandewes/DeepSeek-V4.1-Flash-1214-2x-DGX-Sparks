@@ -150,10 +150,10 @@ index d3892847..355f96d7 100644
                  h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
              h.unlock();
 diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
-index 64dd2b37..1a1dc61f 100644
+index f6f459ae..b50cbc1b 100644
 --- a/zig/src/core/lane_rounds.zig
 +++ b/zig/src/core/lane_rounds.zig
-@@ -335,6 +335,11 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
+@@ -355,6 +355,11 @@ fn loop(comptime memory: bool, h: *LaneHost, rd: Rounds) void {
              continue;
          }
          if (!work) {
@@ -181,10 +181,10 @@ index 7fbfb782..21f4f783 100644
          begin: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Begun = null,
          piece: ?*const fn (ptr: *anyopaque, s: *Stream, start: u64, end: u64, save: bool) anyerror!void = null,
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 628db20e..d04463d8 100644
+index 7d15d00e..b596b3f6 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -132,6 +132,20 @@ pub const Model = struct {
+@@ -125,6 +125,20 @@ pub const Model = struct {
      grammar: ?*gg.Masks = null,
      /// TF_DSV41_L2PF (l2pf.zig): the filled prefetch tables and the runner's side stream
      l2pf: ?*l2pf_mod.L2pf = null,
@@ -202,10 +202,10 @@ index 628db20e..d04463d8 100644
 +    plan_keep: ?*buffers.Plan = null,
 +    /// External roles bound into `m.weights` (ex_stacks / forms_inplace), re-bound on unpark.
 +    weight_bound_roles: std.ArrayList([]u8) = .empty,
- 
      /// The served engine's DSpark pass: several slots' (slot_pass), else the one-slot pass; null without drafts.
      pub fn draftPass(m: *Model) ?iface.Pass {
-@@ -163,6 +177,14 @@ pub const Model = struct {
+         if (m.slot_pass) |x| return x.pass();
+@@ -155,6 +169,14 @@ pub const Model = struct {
          // gpa.create applies no field defaults: optional parts start null so close() never frees garbage
          m.pass = null;
          m.l2pf = null;
@@ -220,15 +220,15 @@ index 628db20e..d04463d8 100644
          m.sessions = null;
          m.slots = 1;
          m.slot_set = null;
-@@ -264,6 +286,7 @@ pub const Model = struct {
-             .engram_shard_world = if (engram_wkv_shard) world else 1,
+@@ -265,6 +287,7 @@ pub const Model = struct {
          }; // no weights check reads the digests here (load.zig)
          if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+         if (engram_wkv_fp8 and m.tcfg.rank == 0) std.log.info("engram wkv: quantized to FP8 E4M3 + per-row FP32 scale on upload (TF_DSV41_ENGRAM_WKV_FP8=1)", .{});
 +        m.defer_weights = parkBootWanted();
-         var cache: ?prepared.Cache = null;
-         defer if (cache) |*c| c.deinit();
          var rank_pack_digest: ?[32]u8 = null;
-@@ -293,32 +316,46 @@ pub const Model = struct {
+         if (rp_env) |raw_rp| {
+             const rp_path = try rank_pack.resolvePath(gpa, io, raw_rp, m.tcfg.rank, world);
+@@ -291,33 +314,47 @@ pub const Model = struct {
              try rank_pack_cuda.admitLoaded(&m.cfg, &rp);
              const rp_threads = try @import("sys").environment.read(u32, "TF_DSV41_RANK_PACK_THREADS", 8);
              const rp_verify = try @import("sys").environment.read(bool, "TF_DSV41_RANK_PACK_VERIFY", false);
@@ -269,12 +269,13 @@ index 628db20e..d04463d8 100644
 +                });
 +            }
          } else {
-             m.pack = if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
+             m.pack = if (prepared_boot) |*b| b.takePack() else if (o.bound) |b| try Pack.openBound(gpa, io, b) else try Pack.open(gpa, io, pack_dir);
+             if (prepared_boot) |*b| try b.check(try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
              m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
              try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
              // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
--            cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
-+            cache = if (cuda_stage.isStaged(o) or m.defer_weights) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
+-            if (prepared_boot == null and !cuda_stage.isStaged(o)) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
++            if (prepared_boot == null and !cuda_stage.isStaged(o) and !m.defer_weights) cache = try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
              var t_build: i96 = 0;
              var t_upload: i96 = 0;
              const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -290,7 +291,7 @@ index 628db20e..d04463d8 100644
                  var reading: @import("core").checkpoint_read_ahead.Scope = .{};
                  defer reading.deinit();
                  var b: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack };
-@@ -346,24 +383,32 @@ pub const Model = struct {
+@@ -345,24 +382,32 @@ pub const Model = struct {
                  t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
              }
              {
@@ -336,9 +337,9 @@ index 628db20e..d04463d8 100644
 -                t_build += t1 - t0;
 -                t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
              }
-             @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
+             if (prepared_boot == null) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
              const ms = struct {
-@@ -371,8 +416,14 @@ pub const Model = struct {
+@@ -370,8 +415,14 @@ pub const Model = struct {
                      return @as(f64, @floatFromInt(ns)) / 1e6;
                  }
              }.of;
@@ -354,7 +355,7 @@ index 628db20e..d04463d8 100644
          tr.step("weights", cuda.usage(false));
          m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
          try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
-@@ -439,27 +490,15 @@ pub const Model = struct {
+@@ -438,27 +489,15 @@ pub const Model = struct {
          if ((try longpf.lazyEnv())) if (bp.sizes.fetchOrderedRemove(longpf.lazy_role)) |kv| {
              pf.state(&m.f).long.lazy = .{ .bytes = kv.value };
          };
@@ -386,7 +387,7 @@ index 628db20e..d04463d8 100644
          // no size cap: a 1M limit + 2,048 rows is 538 MB
          const want: usize = @intCast(m.f.opts.rope_rows * 64 * 4);
          try cuda_stage.uploadRope(gpa, io, a, assets, asset_names.rope, want, &m.runner, &m.f, &m.driver);
-@@ -469,6 +508,7 @@ pub const Model = struct {
+@@ -468,6 +507,7 @@ pub const Model = struct {
          m.f.engram = &m.host;
          if (world > 1) m.f.link = &m.session.plan;
          m.f.on_stop = .{ .ctx = &m.session, .run = announceStop };
@@ -394,7 +395,7 @@ index 628db20e..d04463d8 100644
          const several_ok = m.slots == 1 or so.several;
          if (so.enabled and m.f.kv != null and !several_ok)
              if (!quiet) std.log.scoped(.dsv41).warn("sessions: off with {d} live slots (TF_DSV41_SESSION_SLOTS=1 opens them over every slot; the session-slots check has not run on hardware)", .{m.slots});
-@@ -499,6 +539,8 @@ pub const Model = struct {
+@@ -498,6 +538,8 @@ pub const Model = struct {
          if (m.slots > 1) try m.openRows(rows_cap, &bp);
          // TF_DSV41_PREFILL_PIECES: two slots' CED prompts interleave, so the stash ring is a slot's own (swapped)
          if ((try piecesEnv()) and m.slot_set != null and pf.state(&m.f).mode == .replay) try m.slot_set.?.swap(&bp, &@import("ced.zig").roles);
@@ -403,7 +404,7 @@ index 628db20e..d04463d8 100644
          // sessions over several slots: the operations on the activated slot, the row windows' kept ids committed
          if (m.sessions) |x| if (m.rows) |b| {
              x.slot_set = m.slot_set;
-@@ -569,6 +611,184 @@ pub const Model = struct {
+@@ -568,6 +610,184 @@ pub const Model = struct {
          s.announceStop();
      }
  
@@ -588,7 +589,7 @@ index 628db20e..d04463d8 100644
      pub fn close(m: *Model) void {
          m.closeChecked() catch |err| {
              if (!quiet) std.log.err("DeepSeek close incomplete ({t}); model, driver and allocation owner retained", .{err});
-@@ -605,6 +825,10 @@ pub const Model = struct {
+@@ -604,6 +824,10 @@ pub const Model = struct {
              gpa.destroy(p);
          }
          m.runner.deinit();
@@ -599,7 +600,7 @@ index 628db20e..d04463d8 100644
          m.aot.deinit();
          m.pl.deinit();
          m.pack.deinit();
-@@ -661,6 +885,9 @@ test "Draft state: failed model drain retains its context and allocation owner"
+@@ -660,6 +884,9 @@ test "Draft state: failed model drain retains its context and allocation owner"
      m.retained_next = null;
      m.boot_complete = true;
      m.dev_arena = null;
@@ -609,7 +610,7 @@ index 628db20e..d04463d8 100644
      m.ctx = .{ .d = &m.driver, .handle = null, .device = 0 };
      mock.fail_sync = true;
      defer mock.fail_sync = false;
-@@ -669,3 +896,58 @@ test "Draft state: failed model drain retains its context and allocation owner"
+@@ -668,3 +895,58 @@ test "Draft state: failed model drain retains its context and allocation owner"
      try std.testing.expect(retained_models == m);
      try std.testing.expectEqual(@as(usize, 0), mock.freed);
  }
@@ -669,10 +670,10 @@ index 628db20e..d04463d8 100644
 +    @import("core").checkpoint.cache.drop(file);
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
-index 6dc8e7a0..87522b45 100644
+index c1f191be..180e4e6c 100644
 --- a/zig/src/families/deepseek_v41/cuda_weights.zig
 +++ b/zig/src/families/deepseek_v41/cuda_weights.zig
-@@ -42,6 +42,35 @@ pub const Weights = struct {
+@@ -44,6 +44,35 @@ pub const Weights = struct {
          w.map.deinit(w.gpa);
          w.* = undefined;
      }
@@ -708,7 +709,7 @@ index 6dc8e7a0..87522b45 100644
      /// A failure closes admission. Host copy sources and device buffers remain owned until a successful drain.
      pub fn upload(w: *Weights, d: *const cuda.Driver, b: *const named.Builder) !void {
          if (w.poisoned) return error.UploadPoisoned;
-@@ -101,7 +130,9 @@ pub const Weights = struct {
+@@ -114,7 +143,9 @@ pub const Weights = struct {
      fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
          var total: usize = 0;
          for (items, 0..) |n, i| {
@@ -719,7 +720,7 @@ index 6dc8e7a0..87522b45 100644
              for (items[0..i]) |old| if (std.mem.eql(u8, old.name, n.name)) return error.DuplicateWeight;
              total = try std.math.add(usize, total, try w.devLen(n));
          }
-@@ -109,6 +140,7 @@ pub const Weights = struct {
+@@ -122,6 +153,7 @@ pub const Weights = struct {
          try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
          try w.bufs.ensureUnusedCapacity(w.gpa, 1);
          var keys: [2][]u8 = undefined;
@@ -727,8 +728,8 @@ index 6dc8e7a0..87522b45 100644
          var made: usize = 0;
          var published = false;
          errdefer if (!published) {
-@@ -130,11 +162,16 @@ pub const Weights = struct {
-             const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
+@@ -143,11 +175,16 @@ pub const Weights = struct {
+             const dkind: named.Kind = if (w.isEngramWkvFp8(n)) .u8 else if (isPlainF32(n)) .bf16 else n.kind;
              var shape = n.shape;
              if (sl) |s| shape[0] = s.rows;
 -            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank });
@@ -744,9 +745,9 @@ index 6dc8e7a0..87522b45 100644
 +        for (reuse[0..made], keys[0..made]) |reused, key| if (reused) w.gpa.free(key);
          offset = 0;
          for (items) |n| {
-             if (isPlainF32(n)) {
+             if (w.isEngramWkvFp8(n)) {
 diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
-index 83b4aba4..c5056e7f 100644
+index 0bbe5ad9..f887c960 100644
 --- a/zig/src/families/deepseek_v41/draft/lanes.zig
 +++ b/zig/src/families/deepseek_v41/draft/lanes.zig
 @@ -88,6 +88,9 @@ pub const Lanes = struct {
@@ -838,7 +839,7 @@ index de78c54d..ccb79a9c 100644
          const t = r.weights.get(name) orelse return error.NoWeight;
          if (t.len < out.len) return error.NoWeight;
 diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
-index ed8a9682..86c13333 100644
+index bfbd0bf8..cb079c88 100644
 --- a/zig/src/families/deepseek_v41/forward.zig
 +++ b/zig/src/families/deepseek_v41/forward.zig
 @@ -129,6 +129,8 @@ pub const Forward = struct {

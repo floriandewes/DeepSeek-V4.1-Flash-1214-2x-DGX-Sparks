@@ -9,6 +9,11 @@ if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   source "$_cfg_root/scripts/local.sh"
   for _n in "${!_cfg_env[@]}"; do [[ "${!_n-}" == "${_cfg_env[$_n]}" ]] || export "$_n=${_cfg_env[$_n]}"; done
   unset _cfg_env
+  # Plain local.sh assignments suppress the trim defaults. Export them so
+  # nccl_extra_collect validates and forwards the overrides to both ranks.
+  for _n in NCCL_MAX_NCHANNELS NCCL_BUFFSIZE NCCL_PROTO; do
+    [[ -z "${!_n:-}" ]] || export "$_n"
+  done
 fi
 if [[ -f "$_cfg_root/.env" ]]; then
   while IFS= read -r _line || [[ -n "$_line" ]]; do
@@ -91,20 +96,29 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8890}"
 CONTEXT="${CONTEXT:-1048576}"
+_POOL_TOKENS_DEFAULTED=0
+[[ -n "${POOL_TOKENS:-}" ]] || _POOL_TOKENS_DEFAULTED=1
 POOL_TOKENS="${POOL_TOKENS:-1572864}"
 PARALLEL="${PARALLEL:-4}"
-MAX_TOKENS="${MAX_TOKENS:-32768}"
+MAX_TOKENS="${MAX_TOKENS:-262144}"
 THINKING="${THINKING:-1}"
 REASONING_EFFORT="${REASONING_EFFORT:-high}"
 # 0106: optional per-effort reasoning token caps when a request omits thinking_budget (0 = disabled)
 THINKING_BUDGET_LOW="${THINKING_BUDGET_LOW:-0}"
 THINKING_BUDGET_MEDIUM="${THINKING_BUDGET_MEDIUM:-0}"
 LOOP_GUARD="${LOOP_GUARD:-0}"   # 1: tensorfold --loop-guard closes reasoning that repeats itself verbatim
+# Optional default sampling flags forwarded to `tensorfold-dsv41 serve` (unset: engine defaults)
+TEMPERATURE="${TEMPERATURE:-}"
+TOP_P="${TOP_P:-}"
+TOP_K="${TOP_K:-}"
+MIN_P="${MIN_P:-}"
 DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
-# Optional host program limit per row or decode cache. Zero keeps every program.
-PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-}}"
+# Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
+GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-24}}"
+PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
+DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-0}"
 KV_SPLIT_COMPACT="${KV_SPLIT_COMPACT:-1}"
 KV_SPLIT_DEDUP="${KV_SPLIT_DEDUP:-1}"
@@ -114,6 +128,8 @@ FORMS_INPLACE="${FORMS_INPLACE:-1}"
 EXPERT_TOPP="${EXPERT_TOPP-0.85}"
 IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
+# 0 (default): keep tool_choice="auto" unconstrained; 1: pass TENSORFOLD_TOOL_GRAMMAR=1 for auto tool grammar enforcement
+TOOL_GRAMMAR="${TOOL_GRAMMAR:-${TENSORFOLD_TOOL_GRAMMAR:-0}}"
 SESSIONS="${SESSIONS:-1}"
 SESSION_SLOTS="${SESSION_SLOTS:-1}"
 # Optional limit on idle session state in the KV pool (GiB; unset = unlimited, 0 = none idle).
@@ -121,11 +137,15 @@ SESSION_RESIDENT_GIB="${SESSION_RESIDENT_GIB:-${TF_DSV41_SESSION_RESIDENT_GIB:-}
 SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
 # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
 SESSION_MARKS="${SESSION_MARKS:-0}"
+# NVMe session persistence tier (1: write/resume under /sessions on both Sparks; 0: RAM-only sessions, no disk writes)
+SESSION_DISK="${SESSION_DISK:-1}"
 SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
 PREFILL_PIECES="${PREFILL_PIECES:-1}"
 PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
 # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
 PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT:-${TF_DSV41_PREFILL_OLDEST_PCT:-}}"
+# 0119: optional share of the time prefill pieces get while other streams decode (above 0, at most 1; unset = the engine's 0.5)
+PREFILL_SHARE="${PREFILL_SHARE:-${TF_DSV41_PREFILL_SHARE:-}}"
 SSE_PACE="${SSE_PACE:-1}"
 ENGRAM_GATE="${ENGRAM_GATE:-1}"
 ENGRAM_WARM="${ENGRAM_WARM:-1}"
@@ -154,6 +174,10 @@ DRAFT_ALPHA="${DRAFT_ALPHA:-}"
 DRAFT_BETA="${DRAFT_BETA:-}"
 DRAFT_TOPP="${DRAFT_TOPP:-}"
 PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+PF_MOE_FP8="${PF_MOE_FP8:-0}"
+PF_MOE_BF16_Y="${PF_MOE_BF16_Y:-0}"
+PF_ROUTER_TC="${PF_ROUTER_TC:-0}"
+PF_WS_KEEP="${PF_WS_KEEP:-0}"
 PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
 R1="${R1:-1}"
 OWN_PREFILL="${OWN_PREFILL:-1}"
@@ -218,15 +242,32 @@ LOOKUP_MAX_ROWS="${LOOKUP_MAX_ROWS:-${TF_DSV41_MAX_ROWS:-}}"
 PREDICTION="${PREDICTION:-1}"
 PREDICTION_MAX="${PREDICTION_MAX:-65536}"
 VISION="${VISION:-1}"
+# 0: run dsv41-vision on head (default); 1: always on worker over CX7; auto: place on worker when it has >= VISION_AUTO_MARGIN_GIB more available RAM
 VISION_ON_WORKER="${VISION_ON_WORKER:-0}"
+VISION_AUTO_MARGIN_GIB="${VISION_AUTO_MARGIN_GIB:-1.0}"
 VISION_WARMUP="${VISION_WARMUP:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
 VISION_ADDR="${VISION_ADDR:-}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
-VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-0}"
+VISION_MALLOC_TUNING="${VISION_MALLOC_TUNING:-1}"
+# Engine host/device memory reclaim defaults (zero speed/quality loss; all overridable):
+#   ENGINE_MALLOC_TUNING=1 : glibc MALLOC_* on engine containers so ~1.4 GiB boot scratch returns to Linux
+#   ARENA=pack             : pack permanent boot GPU buffers into 1 contiguous mapping (2 MiB slack vs ~3600 cuMemAlloc)
+#   EX_STACKS=1            : read routed+shared expert suh/svh stacks in place (~0.45 GiB saved)
+#   STREAM_LAZY=1          : allocate 256 MiB 1M-ctx stream top-k scratch only while streaming prefills run
+#   ENGINE_NCCL_TRIM=1     : cap NCCL from 128 NET/IB connections (1.15 GiB shmem) to 8 (4 ch x 2 MiB); Simple proto under RoCE
+ENGINE_MALLOC_TUNING="${ENGINE_MALLOC_TUNING:-1}"
+ENGINE_NCCL_TRIM="${ENGINE_NCCL_TRIM:-1}"
+ARENA="${ARENA:-${TF_DSV41_ARENA:-pack}}"
+EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
+STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
 VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+VISION_ADAPTIVE_TOKENS="${VISION_ADAPTIVE_TOKENS:-0}"
+_VISION_IDLE_UNLOAD_EXPLICIT=0
+[[ -n "${VISION_IDLE_UNLOAD_S:-}" ]] && _VISION_IDLE_UNLOAD_EXPLICIT=1
+VISION_IDLE_UNLOAD_S="${VISION_IDLE_UNLOAD_S:-$([[ "$VISION_ON_WORKER" == 1 ]] && echo 60 || echo 0)}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
 # spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.
@@ -242,6 +283,12 @@ SPARK_ATTIC_MAX_MIB="${SPARK_ATTIC_MAX_MIB:-2044}"
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
 SERVE_DIP_GIB="${SERVE_DIP_GIB:-2.0}"
+_PF_WS_FLOOR_EXPLICIT=0
+[[ -n "${PF_WS_FLOOR_GIB:-${TF_DSV41_PF_WS_FLOOR_GIB:-}}" ]] && _PF_WS_FLOOR_EXPLICIT=1
+PF_WS_FLOOR_GIB="${PF_WS_FLOOR_GIB:-${TF_DSV41_PF_WS_FLOOR_GIB:-}}"
+_GRAPH_FLOOR_EXPLICIT=0
+[[ -n "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] && _GRAPH_FLOOR_EXPLICIT=1
+GRAPH_FLOOR_GIB="${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}"
 # Optional reserve for memory that grows once after startup (graphs, host programs, Engram cache, held sessions). Unset: engine default (0).
 POST_BOOT_GIB="${POST_BOOT_GIB:-${TF_DSV41_POST_BOOT_GIB:-}}"
 PLAN_TIMEOUT="${PLAN_TIMEOUT:-1800}"
@@ -269,6 +316,8 @@ RANK_PACK_DIR="${RANK_PACK_DIR:-${MODEL_DIR%/}.tfrank}"
 WORKER_RANK_PACK_DIR="${WORKER_RANK_PACK_DIR:-${WORKER_MODEL_DIR%/}.tfrank}"
 PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
 WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
+PREPARED_ONLY="${PREPARED_ONLY:-0}" # 1: boot from verified prepared images + manifest.json without raw checkpoint shards
+PREPARED_KEY="${PREPARED_KEY:-}"    # optional 64-hex key selector when PREPARED_DIR holds multiple prepared keys
 SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
 WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
 RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${MODEL_NAME}}"
@@ -314,8 +363,76 @@ check_nonneg_finite_gib() {
   local name=$1 val=$2 max=${3:-17179869183}
   [[ -z "$val" ]] && return 0
   [[ "$val" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "$name must be a non-negative number, not $val"
-  awk -v v="$val" -v m="$max" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0 && v <= m) }' \
+  LC_ALL=C awk -v v="$val" -v m="$max" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0 && v <= m) }' \
     || die "$name must be a finite number from 0 to $max, not $val"
+}
+
+check_nonneg_int_range() {
+  local name=$1 val=$2 max=$3 max_digits=${#3}
+  [[ -z "$val" ]] && return 0
+  [[ "$val" =~ ^(0|[1-9][0-9]*)$ ]] && (( ${#val} <= max_digits && val <= max )) \
+    || die "$name must be an integer from 0 to $max, not $val"
+}
+
+# Derive safe runtime floors when unset so lowering FLOOR_HARD_GIB to 2.0 does not drag graph/workspace
+# floors down onto MEMGUARD_GIB, while preserving explicit overrides (including higher hard/workspace floors).
+resolve_runtime_floors() {
+  local hard=2.0 ws
+  if [[ "$FLOOR_HARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$FLOOR_HARD_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
+    hard=$FLOOR_HARD_GIB
+  fi
+  if [[ -z "$PF_WS_FLOOR_GIB" ]]; then
+    PF_WS_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" 'BEGIN {
+      v = (h > 3.0 ? h : 3.0)
+      if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
+    }')
+  fi
+  ws=3.0
+  if [[ "$PF_WS_FLOOR_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v v="$PF_WS_FLOOR_GIB" 'BEGIN { exit !(v + 0 == v + 0 && v >= 0) }'; then
+    ws=$PF_WS_FLOOR_GIB
+  fi
+  if [[ -z "$GRAPH_FLOOR_GIB" ]]; then
+    GRAPH_FLOOR_GIB=$(LC_ALL=C awk -v h="$hard" -v w="$ws" 'BEGIN {
+      a = h + 0.0625
+      b = w + 0.125
+      v = 3.5
+      if (a > v) v = a
+      if (b > v) v = b
+      if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
+    }')
+  fi
+}
+
+check_runtime_memory_knobs() {
+  check_nonneg_finite_gib FLOOR_GIB "$FLOOR_GIB"
+  check_nonneg_finite_gib FLOOR_HARD_GIB "$FLOOR_HARD_GIB"
+  check_nonneg_finite_gib SERVE_DIP_GIB "$SERVE_DIP_GIB"
+  check_nonneg_finite_gib POST_BOOT_GIB "$POST_BOOT_GIB"
+  check_nonneg_finite_gib SESSION_RESIDENT_GIB "$SESSION_RESIDENT_GIB"
+  check_nonneg_finite_gib PF_WS_FLOOR_GIB "$PF_WS_FLOOR_GIB"
+  check_nonneg_finite_gib GRAPH_FLOOR_GIB "$GRAPH_FLOOR_GIB"
+  LC_ALL=C awk -v h="$FLOOR_HARD_GIB" -v f="$FLOOR_GIB" 'BEGIN { exit !(h > 0 && h <= f) }' \
+    || die "FLOOR_HARD_GIB ($FLOOR_HARD_GIB) must be > 0 and <= FLOOR_GIB ($FLOOR_GIB)"
+  check_nonneg_int_range GRAPHS_MAX "$GRAPHS_MAX" 2147483647
+  check_nonneg_int_range PROGRAMS_MAX "$PROGRAMS_MAX" 4294967295
+  check_nonneg_int_range DRAFT_GRAPHS_MAX "$DRAFT_GRAPHS_MAX" 4294967295
+  resolve_runtime_floors
+  if (( _PF_WS_FLOOR_EXPLICIT )) && LC_ALL=C awk -v w="$PF_WS_FLOOR_GIB" -v h="$FLOOR_HARD_GIB" 'BEGIN { exit !(w < h) }'; then
+    warn "PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB is below FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
+  fi
+  if (( _GRAPH_FLOOR_EXPLICIT )); then
+    local derived
+    derived=$(LC_ALL=C awk -v h="$FLOOR_HARD_GIB" -v w="$PF_WS_FLOOR_GIB" 'BEGIN {
+      a = h + 0.0625; b = w + 0.125; v = (a > b ? a : b)
+      if (v == int(v)) printf "%.1f", v; else printf "%.10g", v
+    }')
+    if LC_ALL=C awk -v g="$GRAPH_FLOOR_GIB" -v d="$derived" 'BEGIN { exit !(g < d) }'; then
+      warn "GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB is below the derived capture floor (${derived} GiB from FLOOR_HARD_GIB=$FLOOR_HARD_GIB, PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB)"
+    fi
+  fi
+  if [[ "$MEMGUARD_GIB" =~ ^[0-9]+(\.[0-9]+)?$ ]] && LC_ALL=C awk -v g="$GRAPH_FLOOR_GIB" -v m="$MEMGUARD_GIB" 'BEGIN { exit !(m > 0 && g <= m) }'; then
+    warn "GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB is at or below MEMGUARD_GIB=$MEMGUARD_GIB; graph captures may trip memguard"
+  fi
 }
 
 check_prefill_rows() {
@@ -331,6 +448,7 @@ check_prefill_rows() {
 # Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
 dsv41_engine_env() {
   local -n _out=$1
+  resolve_runtime_floors
   _out=(
     "TF_EXPERIMENTAL=deepseek"
     "TF_TP_WORLD=$TP"
@@ -358,14 +476,11 @@ dsv41_engine_env() {
     "TF_DSV41_IMAGES=$IMAGES_MODE"
     "TF_DSV41_BIAS_VL=1"
     "TF_DSV41_GRAMMAR=$GRAMMAR"
-    "TENSORFOLD_TOOL_GRAMMAR=0"
+    "TENSORFOLD_TOOL_GRAMMAR=$TOOL_GRAMMAR"
     "TF_DSV41_SESSIONS=$SESSIONS"
     "TF_DSV41_SESSION_SLOTS=$SESSION_SLOTS"
     "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
     "TF_DSV41_SESSION_MARKS=$SESSION_MARKS"
-    "TF_DSV41_SESSION_DISK=/sessions"
-    "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
-    "TF_DSV41_SESSION_DISK_MIN=1024"
     "TF_DSV41_PREFILL_PIECES=$PREFILL_PIECES"
     "TF_DSV41_PREFILL_DECODE_ROWS=$PREFILL_DECODE_ROWS"
     "TF_SSE_PACE=$SSE_PACE"
@@ -431,16 +546,27 @@ dsv41_engine_env() {
   else
     _out+=(
       "TF_DSV41_PREPARED=/prepared"
-      "TF_DSV41_PREPARED_WRITE=1"
+      $( [[ "$PREPARED_ONLY" == 1 ]] && echo "TF_DSV41_PREPARED_ONLY=1" || echo "TF_DSV41_PREPARED_WRITE=1" )
     )
+    [[ -z "$PREPARED_KEY" ]] || _out+=("TF_DSV41_PREPARED_KEY=$PREPARED_KEY")
   fi
   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
+  [[ -z "$PREFILL_SHARE" ]] || _out+=("TF_DSV41_PREFILL_SHARE=$PREFILL_SHARE")
   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
   [[ -z "$SESSION_RESIDENT_GIB" ]] || _out+=("TF_DSV41_SESSION_RESIDENT_GIB=$SESSION_RESIDENT_GIB")
-  [[ -z "${GRAPH_FLOOR_GIB:-${TF_DSV41_GRAPH_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=${GRAPH_FLOOR_GIB:-$TF_DSV41_GRAPH_FLOOR_GIB}")
-  [[ -z "${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-}}" ]] || _out+=("TF_DSV41_GRAPHS_MAX=${GRAPHS_MAX:-$TF_DSV41_GRAPHS_MAX}")
+  if [[ "$SESSION_DISK" == 1 ]]; then
+    _out+=(
+      "TF_DSV41_SESSION_DISK=/sessions"
+      "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
+      "TF_DSV41_SESSION_DISK_MIN=1024"
+    )
+  fi
+  [[ -z "$PF_WS_FLOOR_GIB" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB")
+  [[ -z "$GRAPH_FLOOR_GIB" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB")
+  [[ -z "$GRAPHS_MAX" ]] || _out+=("TF_DSV41_GRAPHS_MAX=$GRAPHS_MAX")
   [[ -z "$PROGRAMS_MAX" ]] || _out+=("TF_DSV41_PROGRAMS_MAX=$PROGRAMS_MAX")
+  [[ -z "$DRAFT_GRAPHS_MAX" ]] || _out+=("TF_DSV41_DRAFT_GRAPHS_MAX=$DRAFT_GRAPHS_MAX")
   _out+=(
     "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
     "TF_TP_MAILBOX_MAX_KB=1024"
@@ -467,6 +593,7 @@ dsv41_engine_env() {
   [[ -z "$PREFILL_ROWS" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
   [[ "$PF_WS_SHARE" != "1" ]] || _out+=("TF_DSV41_PF_WS_SHARE=1")
+  [[ "$PF_WS_KEEP" != "1" ]] || _out+=("TF_DSV41_PF_WS_KEEP=1")
   [[ "$GM_GU2" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
   [[ -z "$ROUND_GRAPH_HEAD" ]] || _out+=("TF_DSV41_ROUND_GRAPH_HEAD=$ROUND_GRAPH_HEAD")
   [[ -z "$DEPTH_JOINT" ]] || _out+=("TF_DSV41_DEPTH_JOINT=$DEPTH_JOINT")
@@ -508,6 +635,11 @@ dsv41_engine_env() {
   [[ -z "$DRAFT_BETA" ]] || _out+=("TF_DSV41_DRAFT_BETA=$DRAFT_BETA")
   [[ -z "$DRAFT_TOPP" ]] || _out+=("TF_DSV41_DRAFT_TOPP=$DRAFT_TOPP")
   [[ -z "$PF_DENSE_FP8" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
+  [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
+  [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
+  [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
+  [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
+  [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
   [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
   [[ -z "$LOOKUP_MAX_ROWS" ]] || _out+=("TF_DSV41_MAX_ROWS=$LOOKUP_MAX_ROWS")
@@ -545,6 +677,21 @@ dsv41_engine_env() {
   [[ -z "${DRAFT_BETA_TAIL:-${TF_DSV41_DRAFT_BETA_TAIL:-}}" ]] || _out+=("TF_DSV41_DRAFT_BETA_TAIL=${DRAFT_BETA_TAIL:-$TF_DSV41_DRAFT_BETA_TAIL}")
   [[ -z "${ROCE_CPU:-${TF_TP_ROCE_CPU:-}}" ]] || _out+=("TF_TP_ROCE_CPU=${ROCE_CPU:-$TF_TP_ROCE_CPU}")
   [[ -z "${ROCE_BLOCKS:-${TF_TP_ROCE_BLOCKS:-}}" ]] || _out+=("TF_TP_ROCE_BLOCKS=${ROCE_BLOCKS:-$TF_TP_ROCE_BLOCKS}")
+  [[ -z "${ROCE_EXT_VERBS:-${TF_TP_ROCE_EXT_VERBS:-}}" ]] || _out+=("TF_TP_ROCE_EXT_VERBS=${ROCE_EXT_VERBS:-$TF_TP_ROCE_EXT_VERBS}")
+  [[ -z "${ROCE_INLINE:-${TF_TP_ROCE_INLINE:-}}" ]] || _out+=("TF_TP_ROCE_INLINE=${ROCE_INLINE:-$TF_TP_ROCE_INLINE}")
+  [[ -z "${L2PF_SKIP_IX:-${TF_DSV41_L2PF_SKIP_IX:-}}" ]] || _out+=("TF_DSV41_L2PF_SKIP_IX=${L2PF_SKIP_IX:-$TF_DSV41_L2PF_SKIP_IX}")
+  [[ -z "${TF_DSV41_BOOT_TRACE:-}" ]] || _out+=("TF_DSV41_BOOT_TRACE=$TF_DSV41_BOOT_TRACE")
+  [[ -z "$ARENA" || "$ARENA" == 0 || "$ARENA" == off ]] || _out+=("TF_DSV41_ARENA=$ARENA")
+  [[ "$EX_STACKS" != 1 ]] || _out+=("TF_DSV41_EX_STACKS=1")
+  [[ "$STREAM_LAZY" != 1 ]] || _out+=("TF_DSV41_STREAM_LAZY=1")
+  if [[ "$ENGINE_NCCL_TRIM" == 1 ]]; then
+    [[ -n "${NCCL_MAX_NCHANNELS:-}" ]] || _out+=("NCCL_MAX_NCHANNELS=4")
+    [[ -n "${NCCL_BUFFSIZE:-}" ]] || _out+=("NCCL_BUFFSIZE=2097152")
+    [[ -n "${NCCL_PROTO:-}" || "$COMM_BACKEND" != roce ]] || _out+=("NCCL_PROTO=Simple")
+  fi
+  if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then
+    _out+=("MALLOC_ARENA_MAX=2" "MALLOC_MMAP_THRESHOLD_=131072" "MALLOC_TRIM_THRESHOLD_=131072")
+  fi
   _out+=(
     "TF_PARK_BOOT=$TF_PARK_BOOT"
     "TF_PARK_HOLDER=$TF_PARK_HOLDER"
@@ -573,9 +720,17 @@ hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
 engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
 
+check_prepared_knobs() {
+  [[ "$PREPARED_ONLY" =~ ^[01]$ ]] || die "PREPARED_ONLY must be 0 or 1, not $PREPARED_ONLY"
+  [[ -z "$PREPARED_KEY" || "$PREPARED_KEY" =~ ^[0-9a-fA-F]{64}$ ]] || \
+    die "PREPARED_KEY must be a 64-character hex digest, not $PREPARED_KEY"
+}
+
 model_fingerprint() {
   if [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model.safetensors.index.json" ]]; then
     sha256sum "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" | sha256sum | cut -c1-16
+  elif [[ "$PREPARED_ONLY" == 1 && -f "$MODEL_DIR/config.json" ]]; then
+    sha256sum "$MODEL_DIR/config.json" | cut -c1-16
   else
     echo "missing"
   fi
